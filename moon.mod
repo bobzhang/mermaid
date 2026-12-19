@@ -3,7 +3,7 @@ name = "bobzhang/beautiful_mermaid"
 version = "0.2.2"
 
 import {
-  "moonbitlang/async@0.22.10",
+  "moonbitlang/async@0.22.11",
 }
 
 readme = "README.mbt.md"
