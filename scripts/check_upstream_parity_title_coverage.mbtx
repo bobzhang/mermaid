@@ -1,0 +1,164 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Verify that ASCII/Unicode upstream parity regression tests cover exactly
+/// the sample titles from beautiful-mermaid/samples-data.ts.
+///
+/// Usage:
+///   moon run scripts/check_upstream_parity_title_coverage.mbtx
+
+///|
+fn extract_sample_titles(raw : String) -> Array[String] {
+  let titles : Array[String] = []
+  let mut pos = 0
+  let len = raw.length()
+  while pos < len {
+    let view = raw[pos:]
+    match view.find("title:") {
+      None => break
+      Some(rel) => {
+        let mut i = pos + rel + 6
+        while i < len {
+          let c = raw[i]
+          if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+          } else {
+            break
+          }
+        }
+        if i < len && raw[i] == '\'' {
+          let start = i + 1
+          match raw[start:].find("'") {
+            Some(end_rel) => {
+              let end = start + end_rel
+              if end > start {
+                titles.push(raw[start:end].to_owned())
+              }
+              pos = end + 1
+            }
+            None => break
+          }
+        } else {
+          pos = i
+        }
+      }
+    }
+  }
+  titles
+}
+
+///|
+fn extract_parity_titles(raw : String) -> Array[String] {
+  let prefix = "test \"ASCII/Unicode parity regression: "
+  let suffix = " sample\""
+  let titles : Array[String] = []
+  let mut pos = 0
+  let len = raw.length()
+  while pos < len {
+    match raw[pos:].find(prefix) {
+      None => break
+      Some(rel) => {
+        let start = pos + rel + prefix.length()
+        match raw[start:].find(suffix) {
+          None => break
+          Some(end_rel) => {
+            let end = start + end_rel
+            let candidate = raw[start:end].to_owned()
+            if !candidate.contains("\"") && candidate != "" {
+              titles.push(candidate)
+            }
+            pos = end + suffix.length()
+          }
+        }
+      }
+    }
+  }
+  titles
+}
+
+///|
+fn main {
+  let samples_path = "./beautiful-mermaid/samples-data.ts"
+  let parity_path = "./ascii_upstream_parity_regression_test.mbt"
+
+  let samples_raw = @fs.read_text(samples_path)
+  let parity_raw = @fs.read_text(parity_path)
+
+  let sample_titles = extract_sample_titles(samples_raw)
+  let parity_titles = extract_parity_titles(parity_raw)
+
+  let sample_set : Map[String, Bool] = Map([])
+  for title in sample_titles {
+    sample_set[title] = true
+  }
+  let parity_set : Map[String, Bool] = Map([])
+  let seen_parity : Map[String, Bool] = Map([])
+  let duplicate_parity_titles : Array[String] = []
+  let duplicate_seen : Map[String, Bool] = Map([])
+  let unique_duplicates : Array[String] = []
+  for title in parity_titles {
+    parity_set[title] = true
+    if seen_parity.contains(title) {
+      duplicate_parity_titles.push(title)
+      if !duplicate_seen.contains(title) {
+        duplicate_seen[title] = true
+        unique_duplicates.push(title)
+      }
+    } else {
+      seen_parity[title] = true
+    }
+  }
+
+  let missing_in_parity : Array[String] = []
+  for title in sample_titles {
+    if !parity_set.contains(title) {
+      missing_in_parity.push(title)
+    }
+  }
+  let extra_in_parity : Array[String] = []
+  for title in parity_titles {
+    if !sample_set.contains(title) {
+      extra_in_parity.push(title)
+    }
+  }
+
+  let summary : Json = {
+    "sample_titles": sample_titles.length().to_double(),
+    "parity_titles": parity_titles.length().to_double(),
+    "missing_in_parity": missing_in_parity.length().to_double(),
+    "extra_in_parity": extra_in_parity.length().to_double(),
+    "duplicate_parity_titles": duplicate_parity_titles.length().to_double(),
+  }
+
+  println(summary.stringify(indent=2))
+
+  if missing_in_parity.length() > 0 ||
+    extra_in_parity.length() > 0 ||
+    duplicate_parity_titles.length() > 0 {
+    if missing_in_parity.length() > 0 {
+      println("Missing in parity tests:")
+      for title in missing_in_parity {
+        println("- \{title}")
+      }
+    }
+    if extra_in_parity.length() > 0 {
+      println("Extra in parity tests:")
+      for title in extra_in_parity {
+        println("- \{title}")
+      }
+    }
+    if unique_duplicates.length() > 0 {
+      println("Duplicate parity test titles:")
+      for title in unique_duplicates {
+        println("- \{title}")
+      }
+    }
+    @env.exit(1)
+  }
+}

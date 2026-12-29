@@ -1,0 +1,400 @@
+----
+import {
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Compare local dagre ordering trace against upstream dagre trace kernels.
+///
+/// Usage:
+///   moon run scripts/compare_dagre_order_trace.mbtx
+///   moon run scripts/compare_dagre_order_trace.mbtx -- --case case1
+///   moon run scripts/compare_dagre_order_trace.mbtx -- --case case2
+///   moon run scripts/compare_dagre_order_trace.mbtx -- --case case3
+
+///|
+struct PassStep {
+  pass : Int32
+  incoming_from_neighbor : Bool
+  bias_right : Bool
+  crossings : Int32
+  layering : Array[Array[String]]
+}
+
+///|
+struct TraceResult {
+  trace : Array[Array[Array[String]]]
+  pass_trace : Array[PassStep]
+}
+
+///|
+struct LocalPassState {
+  pass : Int32
+  incoming_from_neighbor : Bool
+  bias_right : Bool
+  crossings : Int32
+  layers : Map[Int32, Array[String]]
+}
+
+///|
+async fn run_or_throw(cmd : String, args : Array[String]) -> String {
+  let result = @process.run(cmd, args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stderr = result.stderr_text().trim().to_owned()
+    let stdout = result.stdout_text().trim().to_owned()
+    let joined_args = args.join(" ")
+    let parts : Array[String] = ["command failed: \{cmd} \{joined_args}"]
+    if stderr != "" {
+      parts.push("stderr: \{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout: \{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  result.stdout_text()
+}
+
+///|
+fn parse_case_arg(args : Array[String]) -> String raise {
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--case" {
+      if i + 1 >= args.length() {
+        fail("missing value for --case")
+      }
+      return args[i + 1]
+    }
+    if arg.strip_prefix("--case=") is Some(rest) {
+      return rest.to_owned()
+    }
+    i += 1
+  }
+  "all"
+}
+
+///|
+fn parse_bool(raw : String) -> Bool raise {
+  if raw == "true" {
+    true
+  } else if raw == "false" {
+    false
+  } else {
+    fail("invalid boolean literal: \{raw}")
+  }
+}
+
+///|
+fn parse_int_strict(raw : String) -> Int32 raise {
+  @string.parse_int(raw, radix=10) catch {
+    _ => fail("invalid integer literal: \{raw}")
+  }
+}
+
+///|
+fn parse_node_list(raw : String) -> Array[String] {
+  if raw == "" {
+    return []
+  }
+  raw.split(",").map(fn(s) { s.to_owned() }).collect()
+}
+
+///|
+fn layering_from_rank_map(
+  rank_map : Map[Int32, Array[String]],
+) -> Array[Array[String]] {
+  if rank_map.is_empty() {
+    return []
+  }
+  let mut max_rank = 0
+  let mut first = true
+  for k, _ in rank_map {
+    if first || k > max_rank {
+      max_rank = k
+      first = false
+    }
+  }
+  let layers : Array[Array[String]] = []
+  for rank in 0..<=max_rank {
+    layers.push(rank_map.get(rank).unwrap_or([]))
+  }
+  layers
+}
+
+///|
+fn parse_local_trace_output(stdout : String) -> TraceResult raise {
+  let trace_by_index : Map[Int32, Map[Int32, Array[String]]] = Map([])
+  let pass_by_index : Map[Int32, LocalPassState] = Map([])
+
+  for raw_line in stdout.split("\n") {
+    let line = raw_line.trim().to_owned()
+    if line == "" {
+      continue
+    }
+    let parts = line.split("\t").map(fn(s) { s.to_owned() }).collect()
+    let kind = parts[0]
+    if kind == "TRACE" {
+      if parts.length() < 4 {
+        fail("invalid TRACE line: \{line}")
+      }
+      let trace_index = parse_int_strict(parts[1])
+      let rank = parse_int_strict(parts[2])
+      let nodes = parse_node_list(parts[3])
+      let rank_map = match trace_by_index.get(trace_index) {
+        Some(m) => m
+        None => {
+          let m : Map[Int32, Array[String]] = Map([])
+          trace_by_index[trace_index] = m
+          m
+        }
+      }
+      rank_map[rank] = nodes
+      continue
+    }
+    if kind == "PASS" {
+      if parts.length() < 5 {
+        fail("invalid PASS line: \{line}")
+      }
+      let pass = parse_int_strict(parts[1])
+      pass_by_index[pass] = {
+        pass,
+        incoming_from_neighbor: parse_bool(parts[2]),
+        bias_right: parse_bool(parts[3]),
+        crossings: parse_int_strict(parts[4]),
+        layers: Map([]),
+      }
+      continue
+    }
+    if kind == "PASS_LAYER" {
+      if parts.length() < 4 {
+        fail("invalid PASS_LAYER line: \{line}")
+      }
+      let pass = parse_int_strict(parts[1])
+      let rank = parse_int_strict(parts[2])
+      let nodes = parse_node_list(parts[3])
+      match pass_by_index.get(pass) {
+        Some(pass_state) => pass_state.layers[rank] = nodes
+        None => fail("PASS_LAYER before PASS for pass=\{pass}")
+      }
+      continue
+    }
+    if kind == "BARY" || kind == "CASE" {
+      continue
+    }
+    fail("unknown trace line: \{line}")
+  }
+
+  let trace_indices = trace_by_index.keys().collect()
+  trace_indices.sort()
+  let trace : Array[Array[Array[String]]] = []
+  for trace_index in trace_indices {
+    trace.push(layering_from_rank_map(trace_by_index[trace_index]))
+  }
+
+  let pass_indices = pass_by_index.keys().collect()
+  pass_indices.sort()
+  let pass_trace : Array[PassStep] = []
+  for pass in pass_indices {
+    let state = pass_by_index[pass]
+    pass_trace.push({
+      pass: state.pass,
+      incoming_from_neighbor: state.incoming_from_neighbor,
+      bias_right: state.bias_right,
+      crossings: state.crossings,
+      layering: layering_from_rank_map(state.layers),
+    })
+  }
+
+  { trace, pass_trace, }
+}
+
+///|
+fn layering_to_json(layering : Array[Array[String]]) -> Json {
+  Json::array(
+    layering.map(fn(layer) { Json::array(layer.map(fn(s) { Json::string(s) })) }),
+  )
+}
+
+///|
+fn pass_step_to_json(step : PassStep) -> Json {
+  {
+    "pass": step.pass.to_double(),
+    "incomingFromNeighbor": step.incoming_from_neighbor,
+    "biasRight": step.bias_right,
+    "crossings": step.crossings.to_double(),
+    "layering": layering_to_json(step.layering),
+  }
+}
+
+///|
+fn trace_result_to_json(res : TraceResult) -> Json {
+  {
+    "trace": Json::array(res.trace.map(layering_to_json)),
+    "passTrace": Json::array(res.pass_trace.map(pass_step_to_json)),
+  }
+}
+
+///|
+fn parse_layering_json(val : Json) -> Array[Array[String]] raise {
+  guard val is Array(layers) else { fail("expected layering array") }
+  let out : Array[Array[String]] = []
+  for layer in layers {
+    guard layer is Array(nodes) else { fail("expected layer array") }
+    let row : Array[String] = []
+    for node in nodes {
+      guard node is String(s) else { fail("expected node string") }
+      row.push(s)
+    }
+    out.push(row)
+  }
+  out
+}
+
+///|
+fn parse_trace_result_json(val : Json) -> TraceResult raise {
+  guard val is Object(obj) else { fail("expected trace result object") }
+  guard obj.get("trace") is Some(Array(trace_arr)) else {
+    fail("missing trace array")
+  }
+  let trace : Array[Array[Array[String]]] = []
+  for item in trace_arr {
+    trace.push(parse_layering_json(item))
+  }
+  guard obj.get("passTrace") is Some(Array(pass_arr)) else {
+    fail("missing passTrace array")
+  }
+  let pass_trace : Array[PassStep] = []
+  for item in pass_arr {
+    guard item is Object(step) else { fail("expected pass step object") }
+    guard step.get("pass") is Some(Number(pass_n, ..)) else {
+      fail("missing pass field")
+    }
+    guard step.get("incomingFromNeighbor") is Some(incoming) else {
+      fail("missing incomingFromNeighbor field")
+    }
+    let incoming_bool = match incoming {
+      True => true
+      False => false
+      _ => fail("invalid incomingFromNeighbor boolean")
+    }
+    guard step.get("biasRight") is Some(bias) else {
+      fail("missing biasRight field")
+    }
+    let bias_bool = match bias {
+      True => true
+      False => false
+      _ => fail("invalid biasRight boolean")
+    }
+    guard step.get("crossings") is Some(Number(crossings_n, ..)) else {
+      fail("missing crossings field")
+    }
+    guard step.get("layering") is Some(layering_json) else {
+      fail("missing layering field")
+    }
+    pass_trace.push({
+      pass: pass_n.to_int(),
+      incoming_from_neighbor: incoming_bool,
+      bias_right: bias_bool,
+      crossings: crossings_n.to_int(),
+      layering: parse_layering_json(layering_json),
+    })
+  }
+  { trace, pass_trace, }
+}
+
+///|
+async fn load_upstream_trace(case_arg : String) -> Map[String, TraceResult] {
+  let stdout = run_or_throw("bun", [
+    "run", "scripts/dump_upstream_dagre_order_trace.ts", "--case", case_arg,
+  ])
+  let parsed = @json.parse(stdout)
+  guard parsed is Object(obj) else {
+    fail("expected JSON object from upstream dagre trace")
+  }
+  let out : Map[String, TraceResult] = Map([])
+  for k, v in obj {
+    out[k] = parse_trace_result_json(v)
+  }
+  out
+}
+
+///|
+async fn load_local_trace(case_name : String) -> TraceResult {
+  let stdout = run_or_throw("moon", [
+    "run", "cmd/dagre_trace", "--target", "native", "--", "--case", case_name,
+  ])
+  parse_local_trace_output(stdout)
+}
+
+///|
+fn compare_case(
+  upstream : TraceResult,
+  local_trace : TraceResult,
+) -> Array[String] {
+  let errors : Array[String] = []
+  let local_trace_json = Json::array(local_trace.trace.map(layering_to_json)).stringify(
+    indent=2,
+  )
+  let upstream_trace_json = Json::array(upstream.trace.map(layering_to_json)).stringify(
+    indent=2,
+  )
+  if local_trace_json != upstream_trace_json {
+    errors.push("trace layering mismatch")
+  }
+  let local_pass_json = Json::array(
+    local_trace.pass_trace.map(pass_step_to_json),
+  ).stringify(indent=2)
+  let upstream_pass_json = Json::array(
+    upstream.pass_trace.map(pass_step_to_json),
+  ).stringify(indent=2)
+  if local_pass_json != upstream_pass_json {
+    errors.push("pass trace mismatch")
+  }
+  errors
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let cli_args : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  let case_arg = parse_case_arg(cli_args).to_lower()
+  let upstream_by_case = load_upstream_trace(case_arg)
+  let selected_cases = upstream_by_case.keys().collect()
+  selected_cases.sort()
+  if selected_cases.is_empty() {
+    fail("no upstream cases selected")
+  }
+
+  let mut mismatch_count = 0
+  for case_name in selected_cases {
+    let upstream = upstream_by_case[case_name]
+    let local_trace = load_local_trace(case_name)
+    let errors = compare_case(upstream, local_trace)
+    if errors.is_empty() {
+      println("PASS \{case_name}")
+      continue
+    }
+    mismatch_count += 1
+    println("FAIL \{case_name}")
+    for err in errors {
+      println("  - \{err}")
+    }
+    println("  upstream:")
+    println(trace_result_to_json(upstream).stringify(indent=2))
+    println("  local:")
+    println(trace_result_to_json(local_trace).stringify(indent=2))
+  }
+
+  if mismatch_count > 0 {
+    @env.exit(1)
+  }
+}

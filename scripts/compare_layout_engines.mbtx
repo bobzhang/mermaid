@@ -1,0 +1,565 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/double",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Run layout stress comparison for both local engines and report deltas.
+///
+/// Usage:
+///   moon run scripts/compare_layout_engines.mbtx
+///   moon run scripts/compare_layout_engines.mbtx -- fixtures/layout_stress_001_dense_dag.mmd
+///   moon run scripts/compare_layout_engines.mbtx -- --profile strict --official-timeout-ms 120000 --local-timeout-ms 120000
+///   moon run scripts/compare_layout_engines.mbtx -- --max-avg-weighted-gap-delta 0.0
+///   moon run scripts/compare_layout_engines.mbtx -- --max-avg-logical-crossing-multiplier-delta 0.0
+///   moon run scripts/compare_layout_engines.mbtx -- --max-avg-weighted-gap-delta-elk 0.0
+///   moon run scripts/compare_layout_engines.mbtx -- --max-avg-logical-crossing-multiplier-delta-elk 0.0
+
+///|
+struct StressSummary {
+  avg_weighted_gap_index : Double
+  avg_logical_crossing_multiplier : Double
+  total_local_polyline_crossings : Int32
+  total_local_logical_crossings : Int32
+}
+
+///|
+struct StressResult {
+  fixture : String
+  weighted_gap_index : Double
+  logical_crossing_multiplier : Double
+}
+
+///|
+struct StressPayload {
+  summary : StressSummary
+  results : Array[StressResult]
+}
+
+///|
+struct FixtureDelta {
+  fixture : String
+  delta : Double
+}
+
+///|
+struct CliOptions {
+  pass_through_args : Array[String]
+  max_avg_weighted_gap_delta : Double?
+  max_avg_logical_crossing_multiplier_delta : Double?
+  max_avg_weighted_gap_delta_elk : Double?
+  max_avg_logical_crossing_multiplier_delta_elk : Double?
+}
+
+///|
+fn format_fixed4(value : Double) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * 10000.0).to_int64()
+  let whole = scaled / 10000L
+  let frac = (scaled % 10000L).to_string()
+  let pad = 4 - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+fn parse_non_negative_float(flag : String, raw : String) -> Double raise {
+  let parsed = @string.parse_double(raw) catch {
+    _ => fail("invalid \{flag} value, expected number >= 0")
+  }
+  if parsed.is_nan() || parsed.is_inf() || parsed < 0.0 {
+    fail("invalid \{flag} value, expected number >= 0")
+  }
+  parsed
+}
+
+///|
+fn parse_cli_options(args : Array[String]) -> CliOptions raise {
+  let pass_through_args : Array[String] = []
+  let mut max_avg_weighted_gap_delta : Double? = None
+  let mut max_avg_logical_crossing_multiplier_delta : Double? = None
+  let mut max_avg_weighted_gap_delta_elk : Double? = None
+  let mut max_avg_logical_crossing_multiplier_delta_elk : Double? = None
+
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--max-avg-weighted-gap-delta" {
+      if i + 1 >= args.length() {
+        fail("missing number after --max-avg-weighted-gap-delta")
+      }
+      max_avg_weighted_gap_delta = Some(
+        parse_non_negative_float("--max-avg-weighted-gap-delta", args[i + 1]),
+      )
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--max-avg-weighted-gap-delta=") is Some(rest) {
+      max_avg_weighted_gap_delta = Some(
+        parse_non_negative_float(
+          "--max-avg-weighted-gap-delta",
+          rest.to_owned(),
+        ),
+      )
+      i += 1
+      continue
+    }
+    if arg == "--max-avg-logical-crossing-multiplier-delta" {
+      if i + 1 >= args.length() {
+        fail("missing number after --max-avg-logical-crossing-multiplier-delta")
+      }
+      max_avg_logical_crossing_multiplier_delta = Some(
+        parse_non_negative_float(
+          "--max-avg-logical-crossing-multiplier-delta",
+          args[i + 1],
+        ),
+      )
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--max-avg-logical-crossing-multiplier-delta=")
+      is Some(rest) {
+      max_avg_logical_crossing_multiplier_delta = Some(
+        parse_non_negative_float(
+          "--max-avg-logical-crossing-multiplier-delta",
+          rest.to_owned(),
+        ),
+      )
+      i += 1
+      continue
+    }
+    if arg == "--max-avg-weighted-gap-delta-elk" {
+      if i + 1 >= args.length() {
+        fail("missing number after --max-avg-weighted-gap-delta-elk")
+      }
+      max_avg_weighted_gap_delta_elk = Some(
+        parse_non_negative_float(
+          "--max-avg-weighted-gap-delta-elk",
+          args[i + 1],
+        ),
+      )
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--max-avg-weighted-gap-delta-elk=") is Some(rest) {
+      max_avg_weighted_gap_delta_elk = Some(
+        parse_non_negative_float(
+          "--max-avg-weighted-gap-delta-elk",
+          rest.to_owned(),
+        ),
+      )
+      i += 1
+      continue
+    }
+    if arg == "--max-avg-logical-crossing-multiplier-delta-elk" {
+      if i + 1 >= args.length() {
+        fail(
+          "missing number after --max-avg-logical-crossing-multiplier-delta-elk",
+        )
+      }
+      max_avg_logical_crossing_multiplier_delta_elk = Some(
+        parse_non_negative_float(
+          "--max-avg-logical-crossing-multiplier-delta-elk",
+          args[i + 1],
+        ),
+      )
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--max-avg-logical-crossing-multiplier-delta-elk=")
+      is Some(rest) {
+      max_avg_logical_crossing_multiplier_delta_elk = Some(
+        parse_non_negative_float(
+          "--max-avg-logical-crossing-multiplier-delta-elk",
+          rest.to_owned(),
+        ),
+      )
+      i += 1
+      continue
+    }
+    if arg == "--json" || arg == "--local-layout-engine" {
+      fail(
+        "\{arg} is reserved by scripts/compare_layout_stress.ts and cannot be passed directly",
+      )
+    }
+    if arg.has_prefix("--json=") {
+      fail(
+        "--json is reserved by scripts/compare_layout_stress.ts and cannot be passed directly",
+      )
+    }
+    if arg.has_prefix("--local-layout-engine=") {
+      fail(
+        "--local-layout-engine is reserved by scripts/compare_layout_stress.ts and cannot be passed directly",
+      )
+    }
+    pass_through_args.push(arg)
+    i += 1
+  }
+
+  {
+    pass_through_args,
+    max_avg_weighted_gap_delta,
+    max_avg_logical_crossing_multiplier_delta,
+    max_avg_weighted_gap_delta_elk,
+    max_avg_logical_crossing_multiplier_delta_elk,
+  }
+}
+
+///|
+fn json_number(obj : Map[String, Json], key : String) -> Double raise {
+  match obj.get(key) {
+    Some(Number(n, ..)) => n
+    _ => fail("missing or invalid number field '\{key}'")
+  }
+}
+
+///|
+fn json_string(obj : Map[String, Json], key : String) -> String raise {
+  match obj.get(key) {
+    Some(String(s)) => s
+    _ => fail("missing or invalid string field '\{key}'")
+  }
+}
+
+///|
+fn parse_payload(raw : String) -> StressPayload raise {
+  let parsed = @json.parse(raw)
+  guard parsed is Object(root) else { fail("expected JSON object payload") }
+  guard root.get("summary") is Some(Object(summary_obj)) else {
+    fail("missing summary object")
+  }
+  guard root.get("results") is Some(Array(results_arr)) else {
+    fail("missing results array")
+  }
+  let summary : StressSummary = {
+    avg_weighted_gap_index: json_number(summary_obj, "avgWeightedGapIndex"),
+    avg_logical_crossing_multiplier: json_number(
+      summary_obj, "avgLogicalCrossingMultiplier",
+    ),
+    total_local_polyline_crossings: json_number(
+      summary_obj, "totalLocalPolylineCrossings",
+    ).to_int(),
+    total_local_logical_crossings: json_number(
+      summary_obj, "totalLocalLogicalCrossings",
+    ).to_int(),
+  }
+  let results : Array[StressResult] = []
+  for item in results_arr {
+    guard item is Object(obj) else { fail("expected result object") }
+    results.push({
+      fixture: json_string(obj, "fixture"),
+      weighted_gap_index: json_number(obj, "weightedGapIndex"),
+      logical_crossing_multiplier: json_number(obj, "logicalCrossingMultiplier"),
+    })
+  }
+  { summary, results, }
+}
+
+///|
+async fn run_stress_compare(
+  engine : String,
+  json_path : String,
+  pass_through_args : Array[String],
+) -> StressPayload {
+  let args : Array[String] = [
+    "run", "scripts/compare_layout_stress.ts", "--local-layout-engine", engine, "--json",
+    json_path,
+  ]
+  for extra in pass_through_args {
+    args.push(extra)
+  }
+  let result = @process.run("bun", args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stderr = result.stderr_text().trim().to_owned()
+    let stdout = result.stdout_text().trim().to_owned()
+    let parts : Array[String] = [
+      "compare_layout_stress failed for engine=\{engine} with status=\{result.exit_code}",
+    ]
+    if stderr != "" {
+      parts.push("stderr:\n\{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout:\n\{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  parse_payload(@fs.read_text(json_path))
+}
+
+///|
+fn sort_by_abs_delta(entries : Array[FixtureDelta]) -> Array[FixtureDelta] {
+  let out = entries.copy()
+  out.sort_by(fn(left, right) {
+    let la = left.delta.abs()
+    let ra = right.delta.abs()
+    if la != ra {
+      if ra > la {
+        1
+      } else {
+        -1
+      }
+    } else {
+      left.fixture.compare(right.fixture)
+    }
+  })
+  out
+}
+
+///|
+fn format_top_deltas(entries : Array[FixtureDelta]) -> String {
+  let sorted = sort_by_abs_delta(entries)
+  let limit = if sorted.length() < 8 { sorted.length() } else { 8 }
+  let parts : Array[String] = []
+  for i in 0..<limit {
+    let item = sorted[i]
+    parts.push("\{item.fixture}:\{format_fixed4(item.delta)}")
+  }
+  parts.join(", ")
+}
+
+///|
+fn fixture_index(results : Array[StressResult]) -> Map[String, StressResult] {
+  let index : Map[String, StressResult] = Map([])
+  for row in results {
+    index[row.fixture] = row
+  }
+  index
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let cli_args : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  let options = parse_cli_options(cli_args)
+  let temp_root = @fs.tmpdir(prefix="mermaid-layout-engine-ab-")
+  let legacy_json = "\{temp_root}/legacy.json"
+  let parity_json = "\{temp_root}/dagre-parity.json"
+  let elk_json = "\{temp_root}/elk.json"
+  let elk_layered_json = "\{temp_root}/elk-layered.json"
+
+  let legacy = run_stress_compare(
+    "legacy",
+    legacy_json,
+    options.pass_through_args,
+  )
+  let parity = run_stress_compare(
+    "dagre-parity",
+    parity_json,
+    options.pass_through_args,
+  )
+  let elk = run_stress_compare("elk", elk_json, options.pass_through_args)
+  let elk_layered = run_stress_compare(
+    "elk-layered",
+    elk_layered_json,
+    options.pass_through_args,
+  )
+
+  let ls = legacy.summary
+  let ps = parity.summary
+  let es = elk.summary
+  let els = elk_layered.summary
+
+  let parity_wg_delta = ps.avg_weighted_gap_index - ls.avg_weighted_gap_index
+  let parity_lc_delta = ps.avg_logical_crossing_multiplier -
+    ls.avg_logical_crossing_multiplier
+  let parity_poly_delta = ps.total_local_polyline_crossings -
+    ls.total_local_polyline_crossings
+  let parity_log_delta = ps.total_local_logical_crossings -
+    ls.total_local_logical_crossings
+
+  let elk_wg_delta = es.avg_weighted_gap_index - ls.avg_weighted_gap_index
+  let elk_lc_delta = es.avg_logical_crossing_multiplier -
+    ls.avg_logical_crossing_multiplier
+  let elk_poly_delta = es.total_local_polyline_crossings -
+    ls.total_local_polyline_crossings
+  let elk_log_delta = es.total_local_logical_crossings -
+    ls.total_local_logical_crossings
+
+  let elk_layered_wg_delta = els.avg_weighted_gap_index -
+    ls.avg_weighted_gap_index
+  let elk_layered_lc_delta = els.avg_logical_crossing_multiplier -
+    ls.avg_logical_crossing_multiplier
+  let elk_layered_poly_delta = els.total_local_polyline_crossings -
+    ls.total_local_polyline_crossings
+  let elk_layered_log_delta = els.total_local_logical_crossings -
+    ls.total_local_logical_crossings
+
+  let legacy_by_fixture = fixture_index(legacy.results)
+  let parity_by_fixture = fixture_index(parity.results)
+  let elk_by_fixture = fixture_index(elk.results)
+  let elk_layered_by_fixture = fixture_index(elk_layered.results)
+
+  let all_fixtures = legacy_by_fixture.keys().collect()
+  all_fixtures.sort()
+
+  let parity_wg_deltas : Array[FixtureDelta] = []
+  let parity_lc_deltas : Array[FixtureDelta] = []
+  let elk_wg_deltas : Array[FixtureDelta] = []
+  let elk_lc_deltas : Array[FixtureDelta] = []
+  let elk_layered_wg_deltas : Array[FixtureDelta] = []
+  let elk_layered_lc_deltas : Array[FixtureDelta] = []
+
+  for fixture in all_fixtures {
+    guard legacy_by_fixture.get(fixture) is Some(lf) &&
+      parity_by_fixture.get(fixture) is Some(pf) &&
+      elk_by_fixture.get(fixture) is Some(ef) &&
+      elk_layered_by_fixture.get(fixture) is Some(elf) else {
+      fail("fixture mismatch between engines: \{fixture}")
+    }
+    parity_wg_deltas.push({
+      fixture,
+      delta: pf.weighted_gap_index - lf.weighted_gap_index,
+    })
+    parity_lc_deltas.push({
+      fixture,
+      delta: pf.logical_crossing_multiplier - lf.logical_crossing_multiplier,
+    })
+    elk_wg_deltas.push({
+      fixture,
+      delta: ef.weighted_gap_index - lf.weighted_gap_index,
+    })
+    elk_lc_deltas.push({
+      fixture,
+      delta: ef.logical_crossing_multiplier - lf.logical_crossing_multiplier,
+    })
+    elk_layered_wg_deltas.push({
+      fixture,
+      delta: elf.weighted_gap_index - lf.weighted_gap_index,
+    })
+    elk_layered_lc_deltas.push({
+      fixture,
+      delta: elf.logical_crossing_multiplier - lf.logical_crossing_multiplier,
+    })
+  }
+
+  println("=== local engine A/B summary (dagre-parity - legacy) ===")
+  println("fixtures=\{all_fixtures.length()}")
+  println(
+    "avg_weighted_gap_index legacy=\{format_fixed4(ls.avg_weighted_gap_index)} dagre_parity=\{format_fixed4(ps.avg_weighted_gap_index)} delta=\{format_fixed4(parity_wg_delta)}",
+  )
+  println(
+    "avg_logical_crossing_multiplier legacy=\{format_fixed4(ls.avg_logical_crossing_multiplier)} dagre_parity=\{format_fixed4(ps.avg_logical_crossing_multiplier)} delta=\{format_fixed4(parity_lc_delta)}",
+  )
+  println(
+    "total_local_polyline_crossings legacy=\{ls.total_local_polyline_crossings} dagre_parity=\{ps.total_local_polyline_crossings} delta=\{parity_poly_delta}",
+  )
+  println(
+    "total_local_logical_crossings legacy=\{ls.total_local_logical_crossings} dagre_parity=\{ps.total_local_logical_crossings} delta=\{parity_log_delta}",
+  )
+  println(
+    "top_weighted_gap_fixture_deltas=\{format_top_deltas(parity_wg_deltas)}",
+  )
+  println(
+    "top_logical_multiplier_fixture_deltas=\{format_top_deltas(parity_lc_deltas)}",
+  )
+
+  println("\n=== local engine A/B summary (elk - legacy) ===")
+  println("fixtures=\{all_fixtures.length()}")
+  println(
+    "avg_weighted_gap_index legacy=\{format_fixed4(ls.avg_weighted_gap_index)} elk=\{format_fixed4(es.avg_weighted_gap_index)} delta=\{format_fixed4(elk_wg_delta)}",
+  )
+  println(
+    "avg_logical_crossing_multiplier legacy=\{format_fixed4(ls.avg_logical_crossing_multiplier)} elk=\{format_fixed4(es.avg_logical_crossing_multiplier)} delta=\{format_fixed4(elk_lc_delta)}",
+  )
+  println(
+    "total_local_polyline_crossings legacy=\{ls.total_local_polyline_crossings} elk=\{es.total_local_polyline_crossings} delta=\{elk_poly_delta}",
+  )
+  println(
+    "total_local_logical_crossings legacy=\{ls.total_local_logical_crossings} elk=\{es.total_local_logical_crossings} delta=\{elk_log_delta}",
+  )
+  println("top_weighted_gap_fixture_deltas=\{format_top_deltas(elk_wg_deltas)}")
+  println(
+    "top_logical_multiplier_fixture_deltas=\{format_top_deltas(elk_lc_deltas)}",
+  )
+
+  println("\n=== local engine A/B summary (elk-layered - legacy) ===")
+  println("fixtures=\{all_fixtures.length()}")
+  println(
+    "avg_weighted_gap_index legacy=\{format_fixed4(ls.avg_weighted_gap_index)} elk_layered=\{format_fixed4(els.avg_weighted_gap_index)} delta=\{format_fixed4(elk_layered_wg_delta)}",
+  )
+  println(
+    "avg_logical_crossing_multiplier legacy=\{format_fixed4(ls.avg_logical_crossing_multiplier)} elk_layered=\{format_fixed4(els.avg_logical_crossing_multiplier)} delta=\{format_fixed4(elk_layered_lc_delta)}",
+  )
+  println(
+    "total_local_polyline_crossings legacy=\{ls.total_local_polyline_crossings} elk_layered=\{els.total_local_polyline_crossings} delta=\{elk_layered_poly_delta}",
+  )
+  println(
+    "total_local_logical_crossings legacy=\{ls.total_local_logical_crossings} elk_layered=\{els.total_local_logical_crossings} delta=\{elk_layered_log_delta}",
+  )
+  println(
+    "top_weighted_gap_fixture_deltas=\{format_top_deltas(elk_layered_wg_deltas)}",
+  )
+  println(
+    "top_logical_multiplier_fixture_deltas=\{format_top_deltas(elk_layered_lc_deltas)}",
+  )
+  println("legacy_report=\{legacy_json}")
+  println("dagre_parity_report=\{parity_json}")
+  println("elk_report=\{elk_json}")
+  println("elk_layered_report=\{elk_layered_json}")
+
+  let mut exit_code = 0
+  if options.max_avg_weighted_gap_delta is Some(threshold) &&
+    parity_wg_delta > threshold {
+    @stdio.stderr.write(
+      @utf8.encode(
+        "avg weighted gap delta threshold exceeded: threshold=\{threshold} delta=\{format_fixed4(parity_wg_delta)}\n",
+      ),
+    )
+    exit_code = 2
+  }
+  if options.max_avg_logical_crossing_multiplier_delta is Some(threshold) &&
+    parity_lc_delta > threshold {
+    @stdio.stderr.write(
+      @utf8.encode(
+        "avg logical crossing multiplier delta threshold exceeded: threshold=\{threshold} delta=\{format_fixed4(parity_lc_delta)}\n",
+      ),
+    )
+    exit_code = 3
+  }
+  if options.max_avg_weighted_gap_delta_elk is Some(threshold) &&
+    elk_wg_delta > threshold {
+    @stdio.stderr.write(
+      @utf8.encode(
+        "avg weighted gap delta (elk) threshold exceeded: threshold=\{threshold} delta=\{format_fixed4(elk_wg_delta)}\n",
+      ),
+    )
+    exit_code = 4
+  }
+  if options.max_avg_logical_crossing_multiplier_delta_elk is Some(threshold) &&
+    elk_lc_delta > threshold {
+    @stdio.stderr.write(
+      @utf8.encode(
+        "avg logical crossing multiplier delta (elk) threshold exceeded: threshold=\{threshold} delta=\{format_fixed4(elk_lc_delta)}\n",
+      ),
+    )
+    exit_code = 5
+  }
+  if exit_code != 0 {
+    @env.exit(exit_code)
+  }
+}

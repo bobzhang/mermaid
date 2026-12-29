@@ -32,7 +32,7 @@ Regenerate the upstream sample smoke test after upstream `samples-data.ts` chang
 - `moon test ascii_flowchart_corpus_test.mbt --target native`
 - `moon test ascii_state_corpus_test.mbt --target native`
 - `CATEGORY=State bun run scripts/check_sample_text_parity.ts` (optional parity audit against upstream text output)
-- `bun run scripts/check_upstream_parity_title_coverage.ts` (ensures parity titles match upstream sample titles exactly)
+- `moon run scripts/check_upstream_parity_title_coverage.mbtx` (ensures parity titles match upstream sample titles exactly)
 
 ## Quick Start
 

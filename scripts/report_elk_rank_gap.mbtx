@@ -1,0 +1,284 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/double",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Report ELK rank-layer parity gaps against official ELK per stress fixture.
+///
+/// Usage:
+///   moon run scripts/report_elk_rank_gap.mbtx
+///   moon run scripts/report_elk_rank_gap.mbtx -- --top 10
+///   moon run scripts/report_elk_rank_gap.mbtx -- --json /tmp/elk.json
+
+///|
+struct CliOptions {
+  json_path : String?
+  top : Int32
+  pass_through_args : Array[String]
+}
+
+///|
+struct StressResult {
+  fixture : String
+  status : String
+  weighted_gap_index : Double
+  major_rank_exact_match_rate : Double
+  major_rank_avg_displacement : Double
+  major_rank_composition_mismatch_count : Int32
+  major_inversion_rate : Double
+  major_span_ratio : Double
+  minor_span_ratio : Double
+}
+
+///|
+fn parse_positive_int(raw : String, flag : String) -> Int32 raise {
+  let value = @string.parse_int(raw, radix=10) catch {
+    _ => fail("invalid \{flag} value '\{raw}', expected positive integer")
+  }
+  if value <= 0 {
+    fail("invalid \{flag} value '\{raw}', expected positive integer")
+  }
+  value
+}
+
+///|
+fn parse_args(args : Array[String]) -> CliOptions raise {
+  let mut json_path : String? = None
+  let mut top = 8
+  let pass_through_args : Array[String] = []
+
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--json" {
+      if i + 1 >= args.length() {
+        fail("missing path after --json")
+      }
+      json_path = Some(args[i + 1])
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--json=") is Some(rest) {
+      let value = rest.to_owned()
+      if value == "" {
+        fail("missing path after --json=")
+      }
+      json_path = Some(value)
+      i += 1
+      continue
+    }
+    if arg == "--top" {
+      if i + 1 >= args.length() {
+        fail("missing number after --top")
+      }
+      top = parse_positive_int(args[i + 1], "--top")
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--top=") is Some(rest) {
+      top = parse_positive_int(rest.to_owned(), "--top")
+      i += 1
+      continue
+    }
+    pass_through_args.push(arg)
+    i += 1
+  }
+
+  { json_path, top, pass_through_args, }
+}
+
+///|
+async fn run_stress_to_json(
+  path : String,
+  pass_through_args : Array[String],
+) -> Unit {
+  let args : Array[String] = [
+    "run", "scripts/compare_layout_stress.ts", "--local-layout-engine", "elk", "--official-flowchart-renderer",
+    "elk", "--include-rank-layers", "--json", path,
+  ]
+  for extra in pass_through_args {
+    args.push(extra)
+  }
+  let result = @process.run("bun", args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stderr = result.stderr_text().trim().to_owned()
+    let stdout = result.stdout_text().trim().to_owned()
+    let parts : Array[String] = ["elk stress compare failed"]
+    if stderr != "" {
+      parts.push("stderr:\n\{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout:\n\{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+}
+
+///|
+fn format_fixed4(value : Double) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * 10000.0).to_int64()
+  let whole = scaled / 10000L
+  let frac = (scaled % 10000L).to_string()
+  let pad = 4 - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+fn rank_weight(row : StressResult) -> Double {
+  row.weighted_gap_index * 1000.0 +
+  row.major_rank_composition_mismatch_count.to_double() * 10.0 +
+  (1.0 - row.major_rank_exact_match_rate) * 100.0 +
+  row.major_rank_avg_displacement * 10.0
+}
+
+///|
+fn json_string_field(obj : Map[String, Json], key : String) -> String raise {
+  match obj.get(key) {
+    Some(String(s)) => s
+    _ => fail("missing or invalid string field '\{key}'")
+  }
+}
+
+///|
+fn json_number_field(obj : Map[String, Json], key : String) -> Double raise {
+  match obj.get(key) {
+    Some(Number(n, ..)) => n
+    _ => fail("missing or invalid number field '\{key}'")
+  }
+}
+
+///|
+fn json_int_field(obj : Map[String, Json], key : String) -> Int32 raise {
+  json_number_field(obj, key).to_int()
+}
+
+///|
+fn parse_results(raw : String) -> Array[StressResult] raise {
+  let parsed = @json.parse(raw)
+  guard parsed is Object(root) else { fail("expected JSON object report") }
+  let rows = match root.get("results") {
+    Some(Array(arr)) => arr
+    _ => []
+  }
+  let out : Array[StressResult] = []
+  for item in rows {
+    guard item is Object(obj) else { fail("expected object in results array") }
+    out.push({
+      fixture: json_string_field(obj, "fixture"),
+      status: json_string_field(obj, "status"),
+      weighted_gap_index: json_number_field(obj, "weightedGapIndex"),
+      major_rank_exact_match_rate: json_number_field(
+        obj, "majorRankExactMatchRate",
+      ),
+      major_rank_avg_displacement: json_number_field(
+        obj, "majorRankAvgDisplacement",
+      ),
+      major_rank_composition_mismatch_count: json_int_field(
+        obj, "majorRankCompositionMismatchCount",
+      ),
+      major_inversion_rate: json_number_field(obj, "majorInversionRate"),
+      major_span_ratio: json_number_field(obj, "majorSpanRatio"),
+      minor_span_ratio: json_number_field(obj, "minorSpanRatio"),
+    })
+  }
+  out
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let cli_args : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  let options = parse_args(cli_args)
+  let report_path = match options.json_path {
+    Some(path) => path
+    None => {
+      let dir = @fs.tmpdir(prefix="elk-rank-gap-")
+      let path = "\{dir}/elk.json"
+      run_stress_to_json(path, options.pass_through_args)
+      path
+    }
+  }
+
+  let results = parse_results(@fs.read_text(report_path))
+  if results.is_empty() {
+    fail("no results found in \{report_path}")
+  }
+
+  let mut structural_failures = 0
+  let mut rank_heavy_count = 0
+  let mut high_gap_count = 0
+  for row in results {
+    if row.status != "ok" {
+      structural_failures += 1
+    }
+    if row.major_rank_composition_mismatch_count >= 10 {
+      rank_heavy_count += 1
+    }
+    if row.weighted_gap_index >= 0.25 {
+      high_gap_count += 1
+    }
+  }
+
+  let ranked = results.copy()
+  ranked.sort_by(fn(left, right) {
+    let lw = rank_weight(left)
+    let rw = rank_weight(right)
+    if lw != rw {
+      if rw > lw {
+        1
+      } else {
+        -1
+      }
+    } else {
+      left.fixture.compare(right.fixture)
+    }
+  })
+
+  let limit = if options.top < ranked.length() {
+    options.top
+  } else {
+    ranked.length()
+  }
+
+  println("=== elk rank-gap report ===")
+  println(
+    "fixtures=\{results.length()} structural_failures=\{structural_failures}",
+  )
+  println("rank_heavy_fixtures(composition>=10)=\{rank_heavy_count}")
+  println("high_weighted_gap_fixtures(weighted>=0.25)=\{high_gap_count}")
+  println("source_json=\{report_path}")
+  println("")
+  println("top fixtures by rank-gap pressure:")
+  for i in 0..<limit {
+    let row = ranked[i]
+    println(
+      "- \{row.fixture} status=\{row.status} weighted=\{format_fixed4(row.weighted_gap_index)} exact=\{format_fixed4(row.major_rank_exact_match_rate)} disp=\{format_fixed4(row.major_rank_avg_displacement)} composition=\{row.major_rank_composition_mismatch_count} majorInv=\{format_fixed4(row.major_inversion_rate)} majorSpan=\{format_fixed4(row.major_span_ratio)} minorSpan=\{format_fixed4(row.minor_span_ratio)}",
+    )
+  }
+}

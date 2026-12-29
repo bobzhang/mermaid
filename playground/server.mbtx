@@ -1,0 +1,271 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Local HTTP playground server for rendering Mermaid diagrams via the MoonBit JS target.
+///
+/// Usage:
+///   moon run playground/server.mbtx
+///   HOST=127.0.0.1 PORT=4173 moon run playground/server.mbtx
+
+///|
+let max_bytes : Int32 = 256 * 1024
+
+///|
+fn mime_for_ext(ext : String) -> String {
+  match ext {
+    ".html" => "text/html; charset=utf-8"
+    ".css" => "text/css; charset=utf-8"
+    ".js" => "text/javascript; charset=utf-8"
+    ".json" => "application/json; charset=utf-8"
+    ".svg" => "image/svg+xml"
+    ".txt" => "text/plain; charset=utf-8"
+    _ => "application/octet-stream"
+  }
+}
+
+///|
+fn reason_phrase(status : Int32) -> String {
+  match status {
+    200 => "OK"
+    400 => "Bad Request"
+    403 => "Forbidden"
+    404 => "Not Found"
+    405 => "Method Not Allowed"
+    413 => "Payload Too Large"
+    422 => "Unprocessable Entity"
+    _ => "Internal Server Error"
+  }
+}
+
+///|
+async fn send_json(
+  conn : @http.ServerConnection,
+  status : Int32,
+  payload : Json,
+) -> Unit {
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([
+    (
+      @http.CaseInsensitiveString("content-type"),
+      "application/json; charset=utf-8",
+    ),
+    (@http.CaseInsensitiveString("cache-control"), "no-store"),
+  ])
+  conn.send_response(status, reason_phrase(status), extra_headers=headers)
+  conn.write(@utf8.encode(payload.stringify()))
+  conn.end_response()
+}
+
+///|
+async fn send_text(
+  conn : @http.ServerConnection,
+  status : Int32,
+  body : String,
+) -> Unit {
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([
+    (@http.CaseInsensitiveString("content-type"), "text/plain; charset=utf-8"),
+  ])
+  conn.send_response(status, reason_phrase(status), extra_headers=headers)
+  conn.write(@utf8.encode(body))
+  conn.end_response()
+}
+
+///|
+async fn run_moon_render(root_dir : String, diagram : String) -> (Bool, Json) {
+  let result = @process.run(
+    "moon",
+    ["run", "cmd/main", "--target", "js", "--", diagram],
+    cwd=root_dir,
+    stdout=Collect,
+    stderr=Collect,
+  )
+  let output = result.stdout_text().trim().to_owned()
+  let stderr = result.stderr_text().trim().to_owned()
+  if result.exit_code != 0 {
+    let parts : Array[String] = []
+    if stderr != "" {
+      parts.push(stderr)
+    }
+    if output != "" {
+      parts.push(output)
+    }
+    let detail = if parts.is_empty() {
+      "Renderer process failed"
+    } else {
+      parts.join("\n")
+    }
+    return (false, { "ok": false, "error": detail })
+  }
+  if output.has_prefix("<svg") {
+    return (true, { "ok": true, "svg": output })
+  }
+  if output.has_prefix("Error:") {
+    return (false, { "ok": false, "error": output })
+  }
+  let fallback = if output != "" {
+    output
+  } else if stderr != "" {
+    stderr
+  } else {
+    "Unexpected renderer output"
+  }
+  (false, { "ok": false, "error": fallback })
+}
+
+///|
+fn strip_query(raw_path : String) -> String {
+  match raw_path.find("?") {
+    Some(idx) => raw_path[:idx].to_owned()
+    None => raw_path
+  }
+}
+
+///|
+async fn serve_static(
+  public_dir : String,
+  raw_path : String,
+  is_head : Bool,
+  conn : @http.ServerConnection,
+) -> Unit {
+  let clean_path = strip_query(raw_path)
+  let rel = if clean_path == "/" || clean_path == "" {
+    "index.html"
+  } else if clean_path.strip_prefix("/") is Some(rest) {
+    rest.to_owned()
+  } else {
+    clean_path
+  }
+  let full_path = @path.Path(public_dir)
+    .join(@path.Path(rel))
+    .normalize()
+    .to_string()
+  let normalized_public = @path.Path(public_dir).normalize().to_string()
+  if full_path != normalized_public &&
+    !full_path.has_prefix("\{normalized_public}/") {
+    send_text(conn, 403, "Forbidden")
+    return
+  }
+
+  let exists = @fs.exists(full_path) catch { _ => false }
+  if !exists {
+    send_text(conn, 404, "Not Found")
+    return
+  }
+  let file_kind = @fs.kind(full_path) catch {
+    _ => {
+      send_text(conn, 404, "Not Found")
+      return
+    }
+  }
+  if file_kind != Regular {
+    send_text(conn, 404, "Not Found")
+    return
+  }
+
+  let body = @fs.read_binary(full_path)
+  let ext = @path.Path(full_path).extname().to_owned()
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([
+    (@http.CaseInsensitiveString("content-type"), mime_for_ext(ext)),
+    (@http.CaseInsensitiveString("cache-control"), "no-store"),
+  ])
+  conn.send_response(200, "OK", extra_headers=headers)
+  if !is_head {
+    conn.write(body)
+  }
+  conn.end_response()
+}
+
+///|
+fn main {
+  let host = @env.get_env_var("HOST").unwrap_or("127.0.0.1")
+  let port_str = @env.get_env_var("PORT").unwrap_or("4173")
+  let port = @string.parse_int(port_str, radix=10) catch {
+    _ => fail("Invalid PORT: \{port_str}")
+  }
+  let cwd = @env.current_dir().unwrap_or(".")
+  let root_dir = if @fs.exists("\{cwd}/playground/public") {
+    cwd
+  } else if @fs.exists("\{cwd}/public") {
+    @path.Path(cwd).dirname().to_string()
+  } else {
+    cwd
+  }
+  let public_dir = "\{root_dir}/playground/public"
+
+  let addr = @socket.Addr::resolve(host, port=port.to_uint16())
+  let server = @http.Server::Server(addr, reuse_addr=true)
+  println("Mermaid playground: http://\{host}:\{port}")
+  server.run_forever(
+    async fn(req, conn) {
+      let clean_path = strip_query(req.path)
+      if req.meth == @http.RequestMethod::Post && clean_path == "/api/render" {
+        let raw_bytes = conn.read_all() catch {
+          _ => {
+            send_json(conn, 400, { "ok": false, "error": "Invalid JSON body" })
+            return
+          }
+        }
+        if raw_bytes.length() > max_bytes {
+          send_json(conn, 413, {
+            "ok": false,
+            "error": "Request body too large",
+          })
+          return
+        }
+        let text = @utf8.decode(raw_bytes) catch {
+          _ => {
+            send_json(conn, 400, { "ok": false, "error": "Invalid JSON body" })
+            return
+          }
+        }
+        let parsed = @json.parse(text) catch {
+          _ => {
+            send_json(conn, 400, { "ok": false, "error": "Invalid JSON body" })
+            return
+          }
+        }
+        guard parsed is Object(obj) &&
+          obj.get("diagram") is Some(String(diagram)) else {
+          send_json(conn, 400, {
+            "ok": false,
+            "error": "Field `diagram` must be a string.",
+          })
+          return
+        }
+        if diagram.length() > 40000 {
+          send_json(conn, 413, {
+            "ok": false,
+            "error": "Diagram text is too large (max 40k chars).",
+          })
+          return
+        }
+        let (ok, payload) = run_moon_render(root_dir, diagram)
+        send_json(conn, if ok { 200 } else { 422 }, payload)
+        return
+      }
+      if req.meth != @http.RequestMethod::Get &&
+        req.meth != @http.RequestMethod::Head {
+        send_text(conn, 405, "Method Not Allowed")
+        return
+      }
+      serve_static(
+        public_dir,
+        req.path,
+        req.meth == @http.RequestMethod::Head,
+        conn,
+      )
+    },
+    allow_failure=true,
+  )
+}

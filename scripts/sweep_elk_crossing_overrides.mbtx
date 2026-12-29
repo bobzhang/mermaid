@@ -1,0 +1,783 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/double",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Sweep ELK crossing override configurations and report robust candidates.
+///
+/// The sweep executes `report_elk_phase_waterfall.mbtx` for each configuration and
+/// compares against baseline (`trial=1`, `sweep-pass=4`, `kernel=default`).
+///
+/// Usage:
+///   moon run scripts/sweep_elk_crossing_overrides.mbtx
+///   moon run scripts/sweep_elk_crossing_overrides.mbtx -- --trial-counts 1,3,5 --sweep-pass-counts 4,6 --sweep-kernels default,neighbor-median,edge-slot,port-rank
+///   moon run scripts/sweep_elk_crossing_overrides.mbtx -- --model-order-inversion-influences none,0.25,0.5
+///   moon run scripts/sweep_elk_crossing_overrides.mbtx -- --include-regressing --top 20
+///   moon run scripts/sweep_elk_crossing_overrides.mbtx -- --json /tmp/elk_crossing_sweep.json
+
+///|
+struct SweepCliOptions {
+  trial_counts : Array[Int32]
+  sweep_pass_counts : Array[Int32]
+  sweep_kernels : Array[String]
+  model_order_inversion_influences : Array[Double?]
+  include_regressing : Bool
+  top : Int32?
+  json_path : String?
+}
+
+///|
+struct CandidateConfig {
+  trial_count : Int32
+  sweep_pass_count : Int32
+  sweep_kernel : String
+  model_order_inversion_influence : Double?
+}
+
+///|
+struct CandidateMetrics {
+  config : CandidateConfig
+  rank_order_mismatch : Int32
+  rank_order_comparable : Int32
+  post_sweep_order_mismatch : Int32
+  post_sweep_order_comparable : Int32
+  final_order_mismatch : Int32
+  final_order_comparable : Int32
+  weighted_gap : Double
+  logical_crossing_multiplier : Double
+  structural_ok : Int32
+  fixtures : Int32
+}
+
+///|
+struct CandidateDelta {
+  config : CandidateConfig
+  metrics : CandidateMetrics
+  delta_rank_order_mismatch : Int32
+  delta_post_sweep_order_mismatch : Int32
+  delta_final_order_mismatch : Int32
+  delta_weighted_gap : Double
+  delta_logical_crossing_multiplier : Double
+  non_regressing : Bool
+  improved_crossing_parity : Bool
+}
+
+///|
+async fn run_or_throw(cmd : String, args : Array[String]) -> String {
+  let result = @process.run(cmd, args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stdout = result.stdout_text().trim().to_owned()
+    let stderr = result.stderr_text().trim().to_owned()
+    let joined = args.join(" ")
+    let parts : Array[String] = ["command failed: \{cmd} \{joined}"]
+    if stderr != "" {
+      parts.push("stderr:\n\{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout:\n\{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  result.stdout_text()
+}
+
+///|
+fn parse_positive_int(raw : String, flag : String) -> Int32 raise {
+  let trimmed = raw.trim().to_owned()
+  let parsed = @string.parse_int(trimmed, radix=10) catch {
+    _ => fail("invalid \{flag} value: \{raw}")
+  }
+  if parsed <= 0 {
+    fail("invalid \{flag} value: \{raw}")
+  }
+  parsed
+}
+
+///|
+fn parse_positive_int_list(raw : String, flag : String) -> Array[Int32] raise {
+  let seen : Map[Int32, Bool] = Map([])
+  let deduped : Array[Int32] = []
+  for item in raw.split(",") {
+    let trimmed = item.trim().to_owned()
+    if trimmed == "" {
+      continue
+    }
+    let v = parse_positive_int(trimmed, flag)
+    if !seen.contains(v) {
+      seen[v] = true
+      deduped.push(v)
+    }
+  }
+  if deduped.is_empty() {
+    fail("invalid \{flag} value: expected comma-separated positive integers")
+  }
+  deduped.sort()
+  deduped
+}
+
+///|
+fn parse_kernel_list(raw : String, flag : String) -> Array[String] raise {
+  let seen : Map[String, Bool] = Map([])
+  let deduped : Array[String] = []
+  for item in raw.split(",") {
+    let value = item.trim().to_owned().to_lower()
+    if value == "" {
+      continue
+    }
+    if value != "default" &&
+      value != "neighbor-mean" &&
+      value != "neighbor-median" &&
+      value != "edge-slot" &&
+      value != "port-rank" {
+      fail(
+        "invalid \{flag} entry '\{value}', expected default|neighbor-mean|neighbor-median|edge-slot|port-rank",
+      )
+    }
+    if !seen.contains(value) {
+      seen[value] = true
+      deduped.push(value)
+    }
+  }
+  if deduped.is_empty() {
+    fail("invalid \{flag} value: expected comma-separated kernels")
+  }
+  deduped
+}
+
+///|
+fn parse_non_negative_double(raw : String, flag : String) -> Double raise {
+  let parsed = @string.parse_double(raw.trim().to_owned()) catch {
+    _ => fail("invalid \{flag} value: \{raw}")
+  }
+  if parsed.is_nan() || parsed.is_inf() || parsed < 0.0 {
+    fail("invalid \{flag} value: \{raw}")
+  }
+  parsed
+}
+
+///|
+fn parse_model_order_influence_list(
+  raw : String,
+  flag : String,
+) -> Array[Double?] raise {
+  let seen : Map[String, Bool] = Map([])
+  let parsed : Array[Double?] = []
+  for item in raw.split(",") {
+    let entry = item.trim().to_owned().to_lower()
+    if entry == "" {
+      continue
+    }
+    if entry == "none" || entry == "default" {
+      if !seen.contains("none") {
+        seen["none"] = true
+        parsed.push(None)
+      }
+      continue
+    }
+    let value = parse_non_negative_double(entry, flag)
+    let key = value.to_string()
+    if !seen.contains(key) {
+      seen[key] = true
+      parsed.push(Some(value))
+    }
+  }
+  if parsed.is_empty() {
+    fail(
+      "invalid \{flag} value: expected comma-separated values (none or non-negative numbers)",
+    )
+  }
+  parsed.sort_by(fn(left, right) {
+    match (left, right) {
+      (None, None) => 0
+      (None, Some(_)) => -1
+      (Some(_), None) => 1
+      (Some(l), Some(r)) => if l < r { -1 } else if l > r { 1 } else { 0 }
+    }
+  })
+  parsed
+}
+
+///|
+fn parse_cli_options(args : Array[String]) -> SweepCliOptions raise {
+  let mut trial_counts : Array[Int32] = [1, 3, 5, 7]
+  let mut sweep_pass_counts : Array[Int32] = [4, 6]
+  let mut sweep_kernels : Array[String] = [
+    "default", "neighbor-mean", "neighbor-median", "edge-slot", "port-rank",
+  ]
+  let mut model_order_inversion_influences : Array[Double?] = [None]
+  let mut include_regressing = false
+  let mut top : Int32? = None
+  let mut json_path : String? = None
+
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--trial-counts" {
+      if i + 1 >= args.length() {
+        fail("missing value after --trial-counts")
+      }
+      trial_counts = parse_positive_int_list(args[i + 1], "--trial-counts")
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--trial-counts=") is Some(rest) {
+      trial_counts = parse_positive_int_list(rest.to_owned(), "--trial-counts")
+      i += 1
+      continue
+    }
+    if arg == "--sweep-pass-counts" {
+      if i + 1 >= args.length() {
+        fail("missing value after --sweep-pass-counts")
+      }
+      sweep_pass_counts = parse_positive_int_list(
+        args[i + 1],
+        "--sweep-pass-counts",
+      )
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--sweep-pass-counts=") is Some(rest) {
+      sweep_pass_counts = parse_positive_int_list(
+        rest.to_owned(),
+        "--sweep-pass-counts",
+      )
+      i += 1
+      continue
+    }
+    if arg == "--sweep-kernels" {
+      if i + 1 >= args.length() {
+        fail("missing value after --sweep-kernels")
+      }
+      sweep_kernels = parse_kernel_list(args[i + 1], "--sweep-kernels")
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--sweep-kernels=") is Some(rest) {
+      sweep_kernels = parse_kernel_list(rest.to_owned(), "--sweep-kernels")
+      i += 1
+      continue
+    }
+    if arg == "--model-order-inversion-influences" {
+      if i + 1 >= args.length() {
+        fail("missing value after --model-order-inversion-influences")
+      }
+      model_order_inversion_influences = parse_model_order_influence_list(
+        args[i + 1],
+        "--model-order-inversion-influences",
+      )
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--model-order-inversion-influences=") is Some(rest) {
+      model_order_inversion_influences = parse_model_order_influence_list(
+        rest.to_owned(),
+        "--model-order-inversion-influences",
+      )
+      i += 1
+      continue
+    }
+    if arg == "--include-regressing" {
+      include_regressing = true
+      i += 1
+      continue
+    }
+    if arg == "--top" {
+      if i + 1 >= args.length() {
+        fail("missing value after --top")
+      }
+      top = Some(parse_positive_int(args[i + 1], "--top"))
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--top=") is Some(rest) {
+      top = Some(parse_positive_int(rest.to_owned(), "--top"))
+      i += 1
+      continue
+    }
+    if arg == "--json" {
+      if i + 1 >= args.length() {
+        fail("missing path after --json")
+      }
+      json_path = Some(args[i + 1])
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--json=") is Some(rest) {
+      let raw = rest.to_owned()
+      if raw == "" {
+        fail("missing path after --json=")
+      }
+      json_path = Some(raw)
+      i += 1
+      continue
+    }
+    fail("unknown argument: \{arg}")
+  }
+
+  {
+    trial_counts,
+    sweep_pass_counts,
+    sweep_kernels,
+    model_order_inversion_influences,
+    include_regressing,
+    top,
+    json_path,
+  }
+}
+
+///|
+fn candidate_key(config : CandidateConfig) -> String {
+  let infl = match config.model_order_inversion_influence {
+    None => "none"
+    Some(v) => v.to_string()
+  }
+  "\{config.sweep_kernel}|\{config.trial_count}|\{config.sweep_pass_count}|\{infl}"
+}
+
+///|
+fn json_obj(
+  parent : Map[String, Json],
+  key : String,
+) -> Map[String, Json] raise {
+  match parent.get(key) {
+    Some(Object(m)) => m
+    _ => fail("missing object field '\{key}'")
+  }
+}
+
+///|
+fn json_num(parent : Map[String, Json], key : String) -> Double raise {
+  match parent.get(key) {
+    Some(Number(n, ..)) => n
+    _ => fail("missing number field '\{key}'")
+  }
+}
+
+///|
+async fn run_waterfall_for_config(config : CandidateConfig) -> CandidateMetrics {
+  let temp_root = @fs.tmpdir(prefix="elk-crossing-sweep-")
+  let json_path = "\{temp_root}/waterfall.json"
+  let args : Array[String] = [
+    "run",
+    "scripts/report_elk_phase_waterfall.mbtx",
+    "--",
+    "--trial-count",
+    config.trial_count.to_string(),
+    "--sweep-pass-count",
+    config.sweep_pass_count.to_string(),
+    "--sweep-kernel",
+    config.sweep_kernel,
+  ]
+  if config.model_order_inversion_influence is Some(v) {
+    args.push("--model-order-inversion-influence")
+    args.push(v.to_string())
+  }
+  args.push("--json")
+  args.push(json_path)
+  run_or_throw("moon", args) |> ignore
+
+  let parsed = @json.parse(@fs.read_text(json_path))
+  guard parsed is Object(root) else {
+    fail("missing report payload in \{json_path}")
+  }
+  let report = json_obj(root, "report")
+  let cro = json_obj(report, "crossingRankOrder")
+  let cpt = json_obj(report, "crossingPhaseTrace")
+  let e2e = json_obj(report, "endToEnd")
+  {
+    config,
+    rank_order_mismatch: json_num(cro, "orderMismatched").to_int(),
+    rank_order_comparable: json_num(cro, "orderComparable").to_int(),
+    post_sweep_order_mismatch: json_num(cpt, "postSweepOrderMismatched").to_int(),
+    post_sweep_order_comparable: json_num(cpt, "postSweepOrderComparable").to_int(),
+    final_order_mismatch: json_num(cpt, "finalOrderMismatched").to_int(),
+    final_order_comparable: json_num(cpt, "finalOrderComparable").to_int(),
+    weighted_gap: json_num(e2e, "avgWeightedGapIndex"),
+    logical_crossing_multiplier: json_num(e2e, "avgLogicalCrossingMultiplier"),
+    structural_ok: json_num(e2e, "structuralOk").to_int(),
+    fixtures: json_num(e2e, "fixtures").to_int(),
+  }
+}
+
+///|
+fn to_candidate_delta(
+  baseline : CandidateMetrics,
+  metrics : CandidateMetrics,
+) -> CandidateDelta {
+  let epsilon = 1.0e-9
+  let non_regressing = metrics.structural_ok == metrics.fixtures &&
+    metrics.weighted_gap <= baseline.weighted_gap + epsilon &&
+    metrics.logical_crossing_multiplier <=
+    baseline.logical_crossing_multiplier + epsilon
+  let improved_crossing_parity = metrics.rank_order_mismatch <
+    baseline.rank_order_mismatch ||
+    metrics.post_sweep_order_mismatch < baseline.post_sweep_order_mismatch ||
+    metrics.final_order_mismatch < baseline.final_order_mismatch
+  {
+    config: metrics.config,
+    metrics,
+    delta_rank_order_mismatch: metrics.rank_order_mismatch -
+    baseline.rank_order_mismatch,
+    delta_post_sweep_order_mismatch: metrics.post_sweep_order_mismatch -
+    baseline.post_sweep_order_mismatch,
+    delta_final_order_mismatch: metrics.final_order_mismatch -
+    baseline.final_order_mismatch,
+    delta_weighted_gap: metrics.weighted_gap - baseline.weighted_gap,
+    delta_logical_crossing_multiplier: metrics.logical_crossing_multiplier -
+    baseline.logical_crossing_multiplier,
+    non_regressing,
+    improved_crossing_parity,
+  }
+}
+
+///|
+fn dominates(left : CandidateDelta, right : CandidateDelta) -> Bool {
+  let no_worse = left.metrics.rank_order_mismatch <=
+    right.metrics.rank_order_mismatch &&
+    left.metrics.post_sweep_order_mismatch <=
+    right.metrics.post_sweep_order_mismatch &&
+    left.metrics.final_order_mismatch <= right.metrics.final_order_mismatch &&
+    left.metrics.weighted_gap <= right.metrics.weighted_gap &&
+    left.metrics.logical_crossing_multiplier <=
+    right.metrics.logical_crossing_multiplier
+  let strictly_better = left.metrics.rank_order_mismatch <
+    right.metrics.rank_order_mismatch ||
+    left.metrics.post_sweep_order_mismatch <
+    right.metrics.post_sweep_order_mismatch ||
+    left.metrics.final_order_mismatch < right.metrics.final_order_mismatch ||
+    left.metrics.weighted_gap < right.metrics.weighted_gap ||
+    left.metrics.logical_crossing_multiplier <
+    right.metrics.logical_crossing_multiplier
+  no_worse && strictly_better
+}
+
+///|
+fn pareto_front(candidates : Array[CandidateDelta]) -> Array[CandidateDelta] {
+  let out : Array[CandidateDelta] = []
+  for i in 0..<candidates.length() {
+    let candidate = candidates[i]
+    let mut dominated = false
+    for j in 0..<candidates.length() {
+      if i == j {
+        continue
+      }
+      if dominates(candidates[j], candidate) {
+        dominated = true
+        break
+      }
+    }
+    if !dominated {
+      out.push(candidate)
+    }
+  }
+  out
+}
+
+///|
+fn sorted_candidates(
+  candidates : Array[CandidateDelta],
+) -> Array[CandidateDelta] {
+  let out = candidates.copy()
+  out.sort_by(fn(left, right) {
+    if left.metrics.final_order_mismatch != right.metrics.final_order_mismatch {
+      return left.metrics.final_order_mismatch -
+        right.metrics.final_order_mismatch
+    }
+    if left.metrics.post_sweep_order_mismatch !=
+      right.metrics.post_sweep_order_mismatch {
+      return left.metrics.post_sweep_order_mismatch -
+        right.metrics.post_sweep_order_mismatch
+    }
+    if left.metrics.rank_order_mismatch != right.metrics.rank_order_mismatch {
+      return left.metrics.rank_order_mismatch -
+        right.metrics.rank_order_mismatch
+    }
+    if left.metrics.weighted_gap != right.metrics.weighted_gap {
+      return if left.metrics.weighted_gap < right.metrics.weighted_gap {
+        -1
+      } else {
+        1
+      }
+    }
+    if left.metrics.logical_crossing_multiplier !=
+      right.metrics.logical_crossing_multiplier {
+      return if left.metrics.logical_crossing_multiplier <
+        right.metrics.logical_crossing_multiplier {
+        -1
+      } else {
+        1
+      }
+    }
+    candidate_key(left.config).compare(candidate_key(right.config))
+  })
+  out
+}
+
+///|
+fn format_fixed4(value : Double) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * 10000.0).to_int64()
+  let whole = scaled / 10000L
+  let frac = (scaled % 10000L).to_string()
+  let pad = 4 - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+fn fmt_signed_int(n : Int32) -> String {
+  if n >= 0 {
+    "+\{n}"
+  } else {
+    n.to_string()
+  }
+}
+
+///|
+fn fmt_signed_fixed4(v : Double) -> String {
+  if v >= 0.0 {
+    "+\{format_fixed4(v)}"
+  } else {
+    format_fixed4(v)
+  }
+}
+
+///|
+fn fmt_influence(v : Double?) -> String {
+  match v {
+    None => "none"
+    Some(x) => format_fixed4(x)
+  }
+}
+
+///|
+fn print_candidate(prefix : String, row : CandidateDelta) -> Unit {
+  let infl = fmt_influence(row.config.model_order_inversion_influence)
+  let nr = if row.non_regressing { "yes" } else { "no" }
+  let ci = if row.improved_crossing_parity { "yes" } else { "no" }
+  println(
+    "\{prefix} kernel=\{row.config.sweep_kernel} trial=\{row.config.trial_count} sweep=\{row.config.sweep_pass_count} model_order_influence=\{infl} rank=\{row.metrics.rank_order_mismatch}/\{row.metrics.rank_order_comparable} post=\{row.metrics.post_sweep_order_mismatch}/\{row.metrics.post_sweep_order_comparable} final=\{row.metrics.final_order_mismatch}/\{row.metrics.final_order_comparable} wg=\{format_fixed4(row.metrics.weighted_gap)} lc=\{format_fixed4(row.metrics.logical_crossing_multiplier)} d_rank=\{fmt_signed_int(row.delta_rank_order_mismatch)} d_post=\{fmt_signed_int(row.delta_post_sweep_order_mismatch)} d_final=\{fmt_signed_int(row.delta_final_order_mismatch)} d_wg=\{fmt_signed_fixed4(row.delta_weighted_gap)} d_lc=\{fmt_signed_fixed4(row.delta_logical_crossing_multiplier)} non_regressing=\{nr} crossing_improved=\{ci}",
+  )
+}
+
+///|
+fn config_to_json(c : CandidateConfig) -> Json {
+  let infl : Json = match c.model_order_inversion_influence {
+    None => Json::null()
+    Some(v) => Json::number(v)
+  }
+  {
+    "trialCount": c.trial_count.to_double(),
+    "sweepPassCount": c.sweep_pass_count.to_double(),
+    "sweepKernel": c.sweep_kernel,
+    "modelOrderInversionInfluence": infl,
+  }
+}
+
+///|
+fn metrics_to_json(m : CandidateMetrics) -> Json {
+  {
+    "config": config_to_json(m.config),
+    "rankOrderMismatch": m.rank_order_mismatch.to_double(),
+    "rankOrderComparable": m.rank_order_comparable.to_double(),
+    "postSweepOrderMismatch": m.post_sweep_order_mismatch.to_double(),
+    "postSweepOrderComparable": m.post_sweep_order_comparable.to_double(),
+    "finalOrderMismatch": m.final_order_mismatch.to_double(),
+    "finalOrderComparable": m.final_order_comparable.to_double(),
+    "weightedGap": m.weighted_gap,
+    "logicalCrossingMultiplier": m.logical_crossing_multiplier,
+    "structuralOk": m.structural_ok.to_double(),
+    "fixtures": m.fixtures.to_double(),
+  }
+}
+
+///|
+fn delta_to_json(d : CandidateDelta) -> Json {
+  {
+    "config": config_to_json(d.config),
+    "metrics": metrics_to_json(d.metrics),
+    "deltaRankOrderMismatch": d.delta_rank_order_mismatch.to_double(),
+    "deltaPostSweepOrderMismatch": d.delta_post_sweep_order_mismatch.to_double(),
+    "deltaFinalOrderMismatch": d.delta_final_order_mismatch.to_double(),
+    "deltaWeightedGap": d.delta_weighted_gap,
+    "deltaLogicalCrossingMultiplier": d.delta_logical_crossing_multiplier,
+    "nonRegressing": d.non_regressing,
+    "improvedCrossingParity": d.improved_crossing_parity,
+  }
+}
+
+///|
+fn take_top(
+  items : Array[CandidateDelta],
+  top : Int32?,
+) -> Array[CandidateDelta] {
+  match top {
+    None => items
+    Some(n) => {
+      let limit = if n < items.length() { n } else { items.length() }
+      items[:limit].to_owned()
+    }
+  }
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let cli_args : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  let options = parse_cli_options(cli_args)
+  let baseline_config : CandidateConfig = {
+    trial_count: 1,
+    sweep_pass_count: 4,
+    sweep_kernel: "default",
+    model_order_inversion_influence: None,
+  }
+
+  let configs : Array[CandidateConfig] = []
+  let seen : Map[String, Bool] = Map([])
+  fn enqueue(config : CandidateConfig) -> Unit {
+    let key = candidate_key(config)
+    if !seen.contains(key) {
+      seen[key] = true
+      configs.push(config)
+    }
+  }
+
+  enqueue(baseline_config)
+  for sweep_kernel in options.sweep_kernels {
+    for trial_count in options.trial_counts {
+      for sweep_pass_count in options.sweep_pass_counts {
+        for
+          model_order_inversion_influence in options.model_order_inversion_influences {
+          enqueue({
+            trial_count,
+            sweep_pass_count,
+            sweep_kernel,
+            model_order_inversion_influence,
+          })
+        }
+      }
+    }
+  }
+
+  let metrics_by_key : Map[String, CandidateMetrics] = Map([])
+  for config in configs {
+    let infl = fmt_influence(config.model_order_inversion_influence)
+    println(
+      "run kernel=\{config.sweep_kernel} trial=\{config.trial_count} sweep=\{config.sweep_pass_count} model_order_influence=\{infl}",
+    )
+    let metrics = run_waterfall_for_config(config)
+    metrics_by_key[candidate_key(config)] = metrics
+  }
+
+  let baseline = match metrics_by_key.get(candidate_key(baseline_config)) {
+    Some(b) => b
+    None => fail("baseline metrics missing after sweep")
+  }
+
+  let deltas : Array[CandidateDelta] = []
+  for config in configs {
+    if metrics_by_key.get(candidate_key(config)) is Some(metrics) {
+      deltas.push(to_candidate_delta(baseline, metrics))
+    }
+  }
+
+  let non_regressing_raw : Array[CandidateDelta] = []
+  for d in deltas {
+    if d.non_regressing {
+      non_regressing_raw.push(d)
+    }
+  }
+  let non_regressing_candidates = sorted_candidates(non_regressing_raw)
+  let sorted_all_candidates = sorted_candidates(deltas)
+  let pareto_non_regressing_candidates = sorted_candidates(
+    pareto_front(non_regressing_candidates),
+  )
+
+  let mut non_regressing_improved = 0
+  for c in non_regressing_candidates {
+    if c.improved_crossing_parity {
+      non_regressing_improved += 1
+    }
+  }
+
+  println("=== elk crossing override sweep ===")
+  let base_infl = fmt_influence(baseline.config.model_order_inversion_influence)
+  println(
+    "baseline kernel=\{baseline.config.sweep_kernel} trial=\{baseline.config.trial_count} sweep=\{baseline.config.sweep_pass_count} model_order_influence=\{base_infl} rank=\{baseline.rank_order_mismatch}/\{baseline.rank_order_comparable} post=\{baseline.post_sweep_order_mismatch}/\{baseline.post_sweep_order_comparable} final=\{baseline.final_order_mismatch}/\{baseline.final_order_comparable} wg=\{format_fixed4(baseline.weighted_gap)} lc=\{format_fixed4(baseline.logical_crossing_multiplier)} structural_ok=\{baseline.structural_ok}/\{baseline.fixtures}",
+  )
+  println("total_candidates=\{deltas.length()}")
+  println("non_regressing_candidates=\{non_regressing_candidates.length()}")
+  println("non_regressing_crossing_improved=\{non_regressing_improved}")
+  println(
+    "pareto_non_regressing_candidates=\{pareto_non_regressing_candidates.length()}",
+  )
+
+  for c in sorted_all_candidates {
+    if c.improved_crossing_parity {
+      print_candidate("best_crossing_parity", c)
+      break
+    }
+  }
+
+  for c in take_top(non_regressing_candidates, options.top) {
+    print_candidate("candidate", c)
+  }
+  if options.include_regressing {
+    println("=== all candidates ===")
+    for c in take_top(sorted_all_candidates, options.top) {
+      print_candidate("candidate_all", c)
+    }
+  }
+  if !pareto_non_regressing_candidates.is_empty() {
+    println("=== pareto non-regressing ===")
+    for c in take_top(pareto_non_regressing_candidates, options.top) {
+      print_candidate("pareto", c)
+    }
+  }
+
+  if options.json_path is Some(out_path) {
+    let payload : Json = {
+      "generatedAtMs": @env.now().to_double(),
+      "report": {
+        "baseline": metrics_to_json(baseline),
+        "candidates": Json::array(deltas.map(delta_to_json)),
+        "nonRegressingCandidates": Json::array(
+          non_regressing_candidates.map(delta_to_json),
+        ),
+        "paretoNonRegressingCandidates": Json::array(
+          pareto_non_regressing_candidates.map(delta_to_json),
+        ),
+      },
+    }
+    @fs.write_text(
+      out_path,
+      payload.stringify(indent=2),
+      create_mode=CreateOrTruncate,
+    )
+    println("json_report=\{out_path}")
+  }
+}

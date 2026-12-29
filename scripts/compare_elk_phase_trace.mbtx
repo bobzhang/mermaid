@@ -1,0 +1,822 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/double",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Compare local ELK rank/cycle trace against official Mermaid ELK rank layers.
+///
+/// This script is phase-focused:
+/// - local intermediate output comes from `cmd/elk_trace`
+/// - official reference layers come from `compare_layout_stress.ts --include-rank-layers`
+///
+/// Usage:
+///   moon run scripts/compare_elk_phase_trace.mbtx -- fixtures/layout_stress_012_interleaved_subgraph_feedback.mmd
+///   moon run scripts/compare_elk_phase_trace.mbtx -- --json /tmp/elk_phase_trace.json fixtures/layout_stress_012_interleaved_subgraph_feedback.mmd
+
+///|
+struct FixtureEdge {
+  source : String
+  target : String
+}
+
+///|
+struct ParsedFixtureEdges {
+  edges : Array[FixtureEdge]
+  unparsed_edge_lines : Array[String]
+}
+
+///|
+struct LocalTrace {
+  seed_strategy : String
+  rank_layers : Array[Array[String]]
+  oriented_edges : Map[String, Bool]
+  model_order_oriented_edges : Map[String, Bool]
+}
+
+///|
+struct OfficialResult {
+  graph_direction : String
+  major_rank_layers_official_detail : Array[Array[String]]
+}
+
+///|
+struct OrientationMetrics {
+  comparable : Int32
+  matched : Int32
+  mismatched : Int32
+  missing : Int32
+  match_rate : Double
+}
+
+///|
+struct CaseMetrics {
+  fixture : String
+  direction : String
+  seed_strategy : String
+  layer_exact_match_rate : Double
+  layer_avg_displacement : Double
+  layer_composition_mismatch_count : Int32
+  seed_orientation : OrientationMetrics
+  model_order_orientation : OrientationMetrics
+}
+
+///|
+struct CliOptions {
+  fixtures : Array[String]
+  json_path : String?
+}
+
+///|
+async fn run_or_throw(cmd : String, args : Array[String]) -> String {
+  let result = @process.run(cmd, args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stdout = result.stdout_text().trim().to_owned()
+    let stderr = result.stderr_text().trim().to_owned()
+    let joined = args.join(" ")
+    let parts : Array[String] = ["command failed: \{cmd} \{joined}"]
+    if stderr != "" {
+      parts.push("stderr:\n\{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout:\n\{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  result.stdout_text()
+}
+
+///|
+fn is_id_char(ch : Char) -> Bool {
+  (ch >= 'A' && ch <= 'Z') ||
+  (ch >= 'a' && ch <= 'z') ||
+  (ch >= '0' && ch <= '9') ||
+  ch == '_' ||
+  ch == '.' ||
+  ch == '/' ||
+  ch == ':' ||
+  ch == '#' ||
+  ch == '-'
+}
+
+///|
+fn parse_endpoint(raw : String) -> String? {
+  let mut token = raw.trim().to_owned()
+  if token == "" {
+    return None
+  }
+  if token.find(":::") is Some(idx) {
+    token = token[:idx].trim().to_owned()
+  }
+  if token.find("@{") is Some(idx) {
+    token = token[:idx].trim().to_owned()
+  }
+  let buf = StringBuilder()
+  for ch in token {
+    if is_id_char(ch) {
+      buf.write_char(ch)
+    } else {
+      break
+    }
+  }
+  let id = buf.to_string()
+  if id == "" {
+    None
+  } else {
+    Some(id)
+  }
+}
+
+///|
+fn try_parse_labeled_pipe_edge(line : String, op : String) -> FixtureEdge? {
+  match line.find(op) {
+    None => None
+    Some(op_idx) => {
+      let lhs = line[:op_idx].trim().to_owned()
+      let after_op = line[op_idx + op.length():].trim().to_owned()
+      if !after_op.has_prefix("|") {
+        return None
+      }
+      let rest = after_op[1:].to_owned()
+      match rest.find("|") {
+        None => None
+        Some(close_idx) => {
+          let rhs = rest[close_idx + 1:].trim().to_owned()
+          match (parse_endpoint(lhs), parse_endpoint(rhs)) {
+            (Some(source), Some(target)) => Some({ source, target, })
+            _ => None
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn try_parse_inline_label_arrow(line : String) -> FixtureEdge? {
+  // Matches: lhs -- ([...]|"..."|'...'|...|)? --> rhs
+  match line.find("-->") {
+    None => None
+    Some(arrow_idx) => {
+      let before_arrow = line[:arrow_idx].to_owned()
+      let rhs = line[arrow_idx + 3:].trim().to_owned()
+      match before_arrow.find("--") {
+        None => None
+        Some(dash_idx) => {
+          let lhs = before_arrow[:dash_idx].trim().to_owned()
+          let mid = before_arrow[dash_idx + 2:].trim().to_owned()
+          let valid_mid = mid == "" ||
+            (mid.has_prefix("[") && mid.has_suffix("]")) ||
+            (mid.has_prefix("\"") && mid.has_suffix("\"")) ||
+            (mid.has_prefix("'") && mid.has_suffix("'")) ||
+            (mid.has_prefix("|") && mid.has_suffix("|"))
+          if !valid_mid {
+            return None
+          }
+          match (parse_endpoint(lhs), parse_endpoint(rhs)) {
+            (Some(source), Some(target)) => Some({ source, target, })
+            _ => None
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn try_parse_simple_op_edge(line : String, op : String) -> FixtureEdge? {
+  match line.find(op) {
+    None => None
+    Some(op_idx) => {
+      let lhs = line[:op_idx].trim().to_owned()
+      let rhs = line[op_idx + op.length():].trim().to_owned()
+      match (parse_endpoint(lhs), parse_endpoint(rhs)) {
+        (Some(source), Some(target)) => Some({ source, target, })
+        _ => None
+      }
+    }
+  }
+}
+
+///|
+fn parse_edge_line(line : String) -> FixtureEdge? {
+  let pipe_ops : Array[String] = ["-->", "-.->", "===>", "==>"]
+  for op in pipe_ops {
+    if try_parse_labeled_pipe_edge(line, op) is Some(edge) {
+      return Some(edge)
+    }
+  }
+  if try_parse_inline_label_arrow(line) is Some(edge) {
+    return Some(edge)
+  }
+  let simple_ops : Array[String] = ["-.->", "-->", "---", "===>", "==>"]
+  for op in simple_ops {
+    if try_parse_simple_op_edge(line, op) is Some(edge) {
+      return Some(edge)
+    }
+  }
+  None
+}
+
+///|
+fn looks_like_edge_candidate(line : String) -> Bool {
+  line.contains("-->") ||
+  line.contains("-.->") ||
+  line.contains("==>") ||
+  line.contains("===>") ||
+  line.contains("---")
+}
+
+///|
+fn parse_fixture_edges(source : String) -> ParsedFixtureEdges {
+  let edges : Array[FixtureEdge] = []
+  let unparsed_edge_lines : Array[String] = []
+  let dedupe : Map[String, Bool] = Map([])
+
+  for raw_line in source.split("\n") {
+    let raw_str = raw_line.to_owned()
+    let without_comment = match raw_str.find("%%") {
+      Some(idx) => raw_str[:idx].to_owned()
+      None => raw_str
+    }
+    let line = without_comment.trim().to_owned()
+    if line == "" ||
+      line.has_prefix("graph ") ||
+      line.has_prefix("flowchart ") ||
+      line.has_prefix("subgraph ") ||
+      line == "end" {
+      continue
+    }
+    match parse_edge_line(line) {
+      None =>
+        if looks_like_edge_candidate(line) {
+          unparsed_edge_lines.push(line)
+        }
+      Some(edge) => {
+        let key = "\{edge.source}->\{edge.target}"
+        if !dedupe.contains(key) {
+          dedupe[key] = true
+          edges.push(edge)
+        }
+      }
+    }
+  }
+  { edges, unparsed_edge_lines, }
+}
+
+///|
+async fn parse_local_trace(source : String) -> LocalTrace {
+  let stdout = run_or_throw("moon", [
+    "run", "cmd/elk_trace", "--target", "native", "--", "--source", source,
+  ])
+  let rank_layers_by_rank : Map[Int32, Array[String]] = Map([])
+  let oriented_edges : Map[String, Bool] = Map([])
+  let model_order_oriented_edges : Map[String, Bool] = Map([])
+  let mut seed_strategy = ""
+
+  for raw_line in stdout.split("\n") {
+    let line = raw_line.trim().to_owned()
+    if line == "" {
+      continue
+    }
+    let parts = line.split("\t").map(fn(s) { s.to_owned() }).collect()
+    let kind = parts[0]
+    if kind == "SEED" {
+      seed_strategy = if parts.length() > 1 { parts[1] } else { "" }
+      continue
+    }
+    if kind == "SEED_LAYER" {
+      let rank_raw = if parts.length() > 1 { parts[1] } else { "" }
+      let rank = @string.parse_int(rank_raw, radix=10) catch {
+        _ => fail("invalid SEED_LAYER rank line: \{line}")
+      }
+      let nodes_raw = if parts.length() > 2 { parts[2] } else { "" }
+      let nodes : Array[String] = if nodes_raw == "" {
+        []
+      } else {
+        nodes_raw.split(",").map(fn(s) { s.to_owned() }).collect()
+      }
+      rank_layers_by_rank[rank] = nodes
+      continue
+    }
+    if kind == "SEED_EDGE" {
+      let source_id = if parts.length() > 1 { parts[1] } else { "" }
+      let target_id = if parts.length() > 2 { parts[2] } else { "" }
+      if source_id != "" && target_id != "" {
+        oriented_edges["\{source_id}->\{target_id}"] = true
+      }
+      continue
+    }
+    if kind == "FEEDBACK_EDGE_MODEL_ORDER" {
+      let source_id = if parts.length() > 1 { parts[1] } else { "" }
+      let target_id = if parts.length() > 2 { parts[2] } else { "" }
+      if source_id != "" && target_id != "" {
+        model_order_oriented_edges["\{source_id}->\{target_id}"] = true
+      }
+      continue
+    }
+  }
+
+  if rank_layers_by_rank.is_empty() {
+    fail("local trace missing SEED_LAYER output")
+  }
+
+  let mut max_rank = 0
+  let mut first = true
+  for rank, _ in rank_layers_by_rank {
+    if first || rank > max_rank {
+      max_rank = rank
+      first = false
+    }
+  }
+  let rank_layers : Array[Array[String]] = []
+  for rank in 0..<=max_rank {
+    rank_layers.push(rank_layers_by_rank.get(rank).unwrap_or([]))
+  }
+
+  let effective_model_edges : Map[String, Bool] = if model_order_oriented_edges.is_empty() {
+    let copied : Map[String, Bool] = Map([])
+    for k, v in oriented_edges {
+      copied[k] = v
+    }
+    copied
+  } else {
+    model_order_oriented_edges
+  }
+
+  {
+    seed_strategy,
+    rank_layers,
+    oriented_edges,
+    model_order_oriented_edges: effective_model_edges,
+  }
+}
+
+///|
+fn layering_to_rank_map(layers : Array[Array[String]]) -> Map[String, Int32] {
+  let out : Map[String, Int32] = Map([])
+  for rank, layer in layers {
+    for node_id in layer {
+      out[node_id] = rank
+    }
+  }
+  out
+}
+
+///|
+fn layering_to_order_map(layers : Array[Array[String]]) -> Map[String, Int32] {
+  let out : Map[String, Int32] = Map([])
+  for layer in layers {
+    for index, node_id in layer {
+      out[node_id] = index
+    }
+  }
+  out
+}
+
+///|
+fn layer_equal(left : Array[String], right : Array[String]) -> Bool {
+  if left.length() != right.length() {
+    return false
+  }
+  for i in 0..<left.length() {
+    if left[i] != right[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn rank_layer_mismatch_count(
+  left : Array[Array[String]],
+  right : Array[Array[String]],
+) -> Int32 {
+  let max_count = if left.length() > right.length() {
+    left.length()
+  } else {
+    right.length()
+  }
+  let mut mismatch_count = 0
+  for rank in 0..<max_count {
+    let l : Array[String] = if rank < left.length() { left[rank] } else { [] }
+    let r : Array[String] = if rank < right.length() { right[rank] } else { [] }
+    if !layer_equal(l, r) {
+      mismatch_count += 1
+    }
+  }
+  mismatch_count
+}
+
+///|
+fn layer_parity_metrics(
+  local_layers : Array[Array[String]],
+  official_layers : Array[Array[String]],
+) -> (Double, Double, Int32) {
+  let local_rank = layering_to_rank_map(local_layers)
+  let official_rank = layering_to_rank_map(official_layers)
+  let mut shared_node_count = 0
+  let mut exact_match_count = 0
+  let mut displacement_sum = 0
+  for node_id, off_rank in official_rank {
+    match local_rank.get(node_id) {
+      None => ()
+      Some(loc_rank) => {
+        shared_node_count += 1
+        if loc_rank == off_rank {
+          exact_match_count += 1
+        }
+        let diff = loc_rank - off_rank
+        displacement_sum += if diff < 0 { -diff } else { diff }
+      }
+    }
+  }
+  let exact_rate = if shared_node_count == 0 {
+    0.0
+  } else {
+    exact_match_count.to_double() / shared_node_count.to_double()
+  }
+  let avg_disp = if shared_node_count == 0 {
+    0.0
+  } else {
+    displacement_sum.to_double() / shared_node_count.to_double()
+  }
+  (
+    exact_rate,
+    avg_disp,
+    rank_layer_mismatch_count(local_layers, official_layers),
+  )
+}
+
+///|
+fn derive_oriented_edges_from_layers(
+  edges : Array[FixtureEdge],
+  layers : Array[Array[String]],
+) -> Map[String, Bool] {
+  let oriented : Map[String, Bool] = Map([])
+  let rank_by_node = layering_to_rank_map(layers)
+  let order_by_node = layering_to_order_map(layers)
+  for edge in edges {
+    match (rank_by_node.get(edge.source), rank_by_node.get(edge.target)) {
+      (Some(source_rank), Some(target_rank)) =>
+        if source_rank < target_rank {
+          oriented["\{edge.source}->\{edge.target}"] = true
+        } else if source_rank > target_rank {
+          oriented["\{edge.target}->\{edge.source}"] = true
+        } else {
+          let source_order = order_by_node.get(edge.source).unwrap_or(0)
+          let target_order = order_by_node.get(edge.target).unwrap_or(0)
+          if source_order <= target_order {
+            oriented["\{edge.source}->\{edge.target}"] = true
+          } else {
+            oriented["\{edge.target}->\{edge.source}"] = true
+          }
+        }
+      _ => ()
+    }
+  }
+  oriented
+}
+
+///|
+fn orientation_parity(
+  fixture_edges : Array[FixtureEdge],
+  local_oriented : Map[String, Bool],
+  official_oriented : Map[String, Bool],
+) -> OrientationMetrics {
+  let mut comparable = 0
+  let mut matched = 0
+  let mut mismatched = 0
+  let mut missing = 0
+  for edge in fixture_edges {
+    let forward = "\{edge.source}->\{edge.target}"
+    let reverse = "\{edge.target}->\{edge.source}"
+    let loc = if local_oriented.contains(forward) {
+      1
+    } else if local_oriented.contains(reverse) {
+      -1
+    } else {
+      0
+    }
+    let off = if official_oriented.contains(forward) {
+      1
+    } else if official_oriented.contains(reverse) {
+      -1
+    } else {
+      0
+    }
+    if loc == 0 || off == 0 {
+      missing += 1
+      continue
+    }
+    comparable += 1
+    if loc == off {
+      matched += 1
+    } else {
+      mismatched += 1
+    }
+  }
+  let match_rate = if comparable == 0 {
+    0.0
+  } else {
+    matched.to_double() / comparable.to_double()
+  }
+  { comparable, matched, mismatched, missing, match_rate, }
+}
+
+///|
+fn parse_cli_options(args : Array[String]) -> CliOptions raise {
+  let fixtures : Array[String] = []
+  let mut json_path : String? = None
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--json" {
+      if i + 1 >= args.length() {
+        fail("missing value for --json")
+      }
+      json_path = Some(args[i + 1])
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--json=") is Some(rest) {
+      json_path = Some(rest.to_owned())
+      i += 1
+      continue
+    }
+    if arg.has_prefix("--") {
+      fail("unknown option: \{arg}")
+    }
+    fixtures.push(arg)
+    i += 1
+  }
+  if fixtures.is_empty() {
+    fail(
+      "usage: moon run scripts/compare_elk_phase_trace.mbtx -- [--json <path>] <fixture.mmd> [more...]",
+    )
+  }
+  { fixtures, json_path, }
+}
+
+///|
+async fn collect_official_results(
+  fixtures : Array[String],
+) -> Map[String, OfficialResult] {
+  let temp_root = @fs.tmpdir(prefix="elk-phase-trace-official-")
+  let json_path = "\{temp_root}/official.json"
+  let args : Array[String] = ["run", "scripts/compare_layout_stress.ts"]
+  for f in fixtures {
+    args.push(f)
+  }
+  args.push("--local-layout-engine")
+  args.push("elk-layered")
+  args.push("--official-flowchart-renderer")
+  args.push("elk")
+  args.push("--include-rank-layers")
+  args.push("--json")
+  args.push(json_path)
+  run_or_throw("bun", args) |> ignore
+
+  let parsed = @json.parse(@fs.read_text(json_path))
+  let by_fixture : Map[String, OfficialResult] = Map([])
+  guard parsed is Object(root) && root.get("results") is Some(Array(results)) else {
+    return by_fixture
+  }
+  for item in results {
+    guard item is Object(row) else { continue }
+    let fixture = match row.get("fixture") {
+      Some(String(s)) => s
+      _ => ""
+    }
+    let graph_direction = match row.get("graphDirection") {
+      Some(String(s)) => s
+      _ => "UNKNOWN"
+    }
+    guard fixture != "" &&
+      row.get("majorRankLayersOfficialDetail") is Some(Array(details)) else {
+      continue
+    }
+    let layers : Array[Array[String]] = []
+    for maybe_layer in details {
+      guard maybe_layer is Array(nodes) else { continue }
+      let layer : Array[String] = []
+      for value in nodes {
+        if value is String(s) {
+          layer.push(s)
+        }
+      }
+      layers.push(layer)
+    }
+    by_fixture[fixture] = {
+      graph_direction,
+      major_rank_layers_official_detail: layers,
+    }
+  }
+  by_fixture
+}
+
+///|
+async fn compare_fixture(
+  fixture_path : String,
+  official : OfficialResult,
+) -> CaseMetrics {
+  let source = @fs.read_text(fixture_path)
+  let parsed_edges = parse_fixture_edges(source)
+  if !parsed_edges.unparsed_edge_lines.is_empty() {
+    let lines : Array[String] = [
+      "fixture has unparsed edge lines: \{fixture_path}",
+    ]
+    let limit = if parsed_edges.unparsed_edge_lines.length() < 5 {
+      parsed_edges.unparsed_edge_lines.length()
+    } else {
+      5
+    }
+    for i in 0..<limit {
+      lines.push("  \{parsed_edges.unparsed_edge_lines[i]}")
+    }
+    fail(lines.join("\n"))
+  }
+  let local_trace = parse_local_trace(source)
+  let official_layers = official.major_rank_layers_official_detail
+  let (exact_rate, avg_disp, comp_mismatch) = layer_parity_metrics(
+    local_trace.rank_layers,
+    official_layers,
+  )
+  let official_oriented = derive_oriented_edges_from_layers(
+    parsed_edges.edges,
+    official_layers,
+  )
+  let seed_orientation = orientation_parity(
+    parsed_edges.edges,
+    local_trace.oriented_edges,
+    official_oriented,
+  )
+  let model_order_orientation = orientation_parity(
+    parsed_edges.edges,
+    local_trace.model_order_oriented_edges,
+    official_oriented,
+  )
+  {
+    fixture: fixture_path,
+    direction: official.graph_direction,
+    seed_strategy: local_trace.seed_strategy,
+    layer_exact_match_rate: exact_rate,
+    layer_avg_displacement: avg_disp,
+    layer_composition_mismatch_count: comp_mismatch,
+    seed_orientation,
+    model_order_orientation,
+  }
+}
+
+///|
+fn format_fixed4(value : Double) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * 10000.0).to_int64()
+  let whole = scaled / 10000L
+  let frac = (scaled % 10000L).to_string()
+  let pad = 4 - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+fn orientation_to_json(m : OrientationMetrics) -> Json {
+  {
+    "comparable": m.comparable.to_double(),
+    "matched": m.matched.to_double(),
+    "mismatched": m.mismatched.to_double(),
+    "missing": m.missing.to_double(),
+    "matchRate": m.match_rate,
+  }
+}
+
+///|
+fn case_metrics_to_json(row : CaseMetrics) -> Json {
+  {
+    "fixture": row.fixture,
+    "direction": row.direction,
+    "seedStrategy": row.seed_strategy,
+    "layerExactMatchRate": row.layer_exact_match_rate,
+    "layerAvgDisplacement": row.layer_avg_displacement,
+    "layerCompositionMismatchCount": row.layer_composition_mismatch_count.to_double(),
+    "seedOrientation": orientation_to_json(row.seed_orientation),
+    "modelOrderOrientation": orientation_to_json(row.model_order_orientation),
+  }
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let cli_args : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  let options = parse_cli_options(cli_args)
+  let official_by_fixture = collect_official_results(options.fixtures)
+  let results : Array[CaseMetrics] = []
+
+  for fixture_path in options.fixtures {
+    match official_by_fixture.get(fixture_path) {
+      None => fail("missing official rank layers for fixture: \{fixture_path}")
+      Some(official) => results.push(compare_fixture(fixture_path, official))
+    }
+  }
+
+  for row in results {
+    println("\n=== \{row.fixture} ===")
+    println("direction=\{row.direction} seed_strategy=\{row.seed_strategy}")
+    println(
+      "layers exact=\{format_fixed4(row.layer_exact_match_rate)} avg_disp=\{format_fixed4(row.layer_avg_displacement)} composition_mismatch=\{row.layer_composition_mismatch_count}",
+    )
+    println(
+      "seed_orientation comparable=\{row.seed_orientation.comparable} matched=\{row.seed_orientation.matched} mismatch=\{row.seed_orientation.mismatched} missing=\{row.seed_orientation.missing} match_rate=\{format_fixed4(row.seed_orientation.match_rate)}",
+    )
+    println(
+      "model_order_orientation comparable=\{row.model_order_orientation.comparable} matched=\{row.model_order_orientation.matched} mismatch=\{row.model_order_orientation.mismatched} missing=\{row.model_order_orientation.missing} match_rate=\{format_fixed4(row.model_order_orientation.match_rate)}",
+    )
+  }
+
+  let mut sum_layer_exact = 0.0
+  let mut sum_seed_match = 0.0
+  let mut sum_model_match = 0.0
+  let mut total_layer_mismatch = 0
+  let mut total_seed_comparable = 0
+  let mut total_seed_mismatch = 0
+  let mut total_model_comparable = 0
+  let mut total_model_mismatch = 0
+  for row in results {
+    sum_layer_exact += row.layer_exact_match_rate
+    sum_seed_match += row.seed_orientation.match_rate
+    sum_model_match += row.model_order_orientation.match_rate
+    total_layer_mismatch += row.layer_composition_mismatch_count
+    total_seed_comparable += row.seed_orientation.comparable
+    total_seed_mismatch += row.seed_orientation.mismatched
+    total_model_comparable += row.model_order_orientation.comparable
+    total_model_mismatch += row.model_order_orientation.mismatched
+  }
+  let count_d = results.length().to_double()
+  let avg_layer_exact = sum_layer_exact / count_d
+  let avg_seed_orientation_match = sum_seed_match / count_d
+  let avg_model_orientation_match = sum_model_match / count_d
+
+  println("\n=== summary ===")
+  println("fixtures=\{results.length()}")
+  println("avg_layer_exact_match_rate=\{format_fixed4(avg_layer_exact)}")
+  println(
+    "avg_seed_orientation_match_rate=\{format_fixed4(avg_seed_orientation_match)}",
+  )
+  println(
+    "avg_model_order_orientation_match_rate=\{format_fixed4(avg_model_orientation_match)}",
+  )
+  println("total_layer_composition_mismatch=\{total_layer_mismatch}")
+  println(
+    "total_seed_orientation_mismatch=\{total_seed_mismatch}/\{total_seed_comparable}",
+  )
+  println(
+    "total_model_order_orientation_mismatch=\{total_model_mismatch}/\{total_model_comparable}",
+  )
+
+  if options.json_path is Some(out_path) {
+    let payload : Json = {
+      "generatedAtMs": @env.now().to_double(),
+      "results": Json::array(results.map(case_metrics_to_json)),
+      "summary": {
+        "fixtures": results.length().to_double(),
+        "avgLayerExact": avg_layer_exact,
+        "avgSeedOrientationMatch": avg_seed_orientation_match,
+        "avgModelOrientationMatch": avg_model_orientation_match,
+        "totalLayerMismatch": total_layer_mismatch.to_double(),
+        "totalSeedMismatch": total_seed_mismatch.to_double(),
+        "totalSeedComparable": total_seed_comparable.to_double(),
+        "totalModelMismatch": total_model_mismatch.to_double(),
+        "totalModelComparable": total_model_comparable.to_double(),
+      },
+    }
+    @fs.write_text(
+      out_path,
+      payload.stringify(indent=2),
+      create_mode=CreateOrTruncate,
+    )
+    println("json_report=\{out_path}")
+  }
+}
