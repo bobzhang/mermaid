@@ -1,0 +1,412 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/double",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Run stress parity checks for dagre-parity and elk engines with explicit quality gates.
+/// Dagre is compared against official Dagre rendering, ELK against official ELK rendering.
+///
+/// Usage:
+///   moon run scripts/check_layout_parity_gates.mbtx
+///   moon run scripts/check_layout_parity_gates.mbtx -- --profile target
+///   moon run scripts/check_layout_parity_gates.mbtx -- fixtures/layout_stress_001_dense_dag.mmd
+
+///|
+struct StressSummary {
+  fixtures : Int32
+  structural_ok : Int32
+  avg_weighted_gap_index : Double
+  avg_major_rank_exact_match_rate : Double
+  total_major_rank_composition_mismatches : Int32
+  avg_logical_crossing_multiplier : Double
+}
+
+///|
+struct AbsoluteGate {
+  max_avg_weighted_gap_index : Double
+  min_avg_major_rank_exact_match_rate : Double
+  max_total_major_rank_composition_mismatches : Int32
+  max_avg_logical_crossing_multiplier : Double
+}
+
+///|
+struct DeltaGate {
+  max_avg_weighted_gap_index_increase : Double
+  max_avg_major_rank_exact_match_rate_drop : Double
+  max_total_major_rank_composition_mismatches_increase : Int32
+  max_avg_logical_crossing_multiplier_increase : Double
+}
+
+///|
+struct CliOptions {
+  profile : String
+  pass_through_args : Array[String]
+}
+
+///|
+fn baseline_report_path(engine : String) -> String raise {
+  if engine == "dagre-parity" {
+    "testdata/layout_parity/baseline/2026-02-19/dagre-parity.json"
+  } else if engine == "elk" {
+    "testdata/layout_parity/baseline/2026-02-19/elk.json"
+  } else {
+    fail("unknown engine: \{engine}")
+  }
+}
+
+///|
+fn absolute_gate(profile : String, engine : String) -> AbsoluteGate raise {
+  match (profile, engine) {
+    ("baseline", "dagre-parity") =>
+      {
+        max_avg_weighted_gap_index: 0.08,
+        min_avg_major_rank_exact_match_rate: 0.72,
+        max_total_major_rank_composition_mismatches: 0,
+        max_avg_logical_crossing_multiplier: 0.95,
+      }
+    ("baseline", "elk") =>
+      {
+        max_avg_weighted_gap_index: 0.30,
+        min_avg_major_rank_exact_match_rate: 0.10,
+        max_total_major_rank_composition_mismatches: 180,
+        max_avg_logical_crossing_multiplier: 1.05,
+      }
+    ("target", "dagre-parity") =>
+      {
+        max_avg_weighted_gap_index: 0.055,
+        min_avg_major_rank_exact_match_rate: 0.82,
+        max_total_major_rank_composition_mismatches: 0,
+        max_avg_logical_crossing_multiplier: 0.8,
+      }
+    ("target", "elk") =>
+      {
+        max_avg_weighted_gap_index: 0.07,
+        min_avg_major_rank_exact_match_rate: 0.75,
+        max_total_major_rank_composition_mismatches: 3,
+        max_avg_logical_crossing_multiplier: 0.8,
+      }
+    _ => fail("unknown profile/engine: \{profile}/\{engine}")
+  }
+}
+
+///|
+fn delta_gate(profile : String, engine : String) -> DeltaGate raise {
+  match (profile, engine) {
+    ("baseline", "dagre-parity") =>
+      {
+        max_avg_weighted_gap_index_increase: 0.01,
+        max_avg_major_rank_exact_match_rate_drop: 0.03,
+        max_total_major_rank_composition_mismatches_increase: 0,
+        max_avg_logical_crossing_multiplier_increase: 0.05,
+      }
+    ("baseline", "elk") =>
+      {
+        max_avg_weighted_gap_index_increase: 0.03,
+        max_avg_major_rank_exact_match_rate_drop: 0.03,
+        max_total_major_rank_composition_mismatches_increase: 24,
+        max_avg_logical_crossing_multiplier_increase: 0.10,
+      }
+    ("target", "dagre-parity") =>
+      {
+        max_avg_weighted_gap_index_increase: 0.0,
+        max_avg_major_rank_exact_match_rate_drop: 0.0,
+        max_total_major_rank_composition_mismatches_increase: 0,
+        max_avg_logical_crossing_multiplier_increase: 0.0,
+      }
+    ("target", "elk") =>
+      {
+        max_avg_weighted_gap_index_increase: 0.0,
+        max_avg_major_rank_exact_match_rate_drop: 0.0,
+        max_total_major_rank_composition_mismatches_increase: 0,
+        max_avg_logical_crossing_multiplier_increase: 0.0,
+      }
+    _ => fail("unknown profile/engine: \{profile}/\{engine}")
+  }
+}
+
+///|
+fn parse_args(args : Array[String]) -> CliOptions raise {
+  let mut profile = "baseline"
+  let pass_through_args : Array[String] = []
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--profile" {
+      if i + 1 >= args.length() {
+        fail("missing profile after --profile")
+      }
+      let next = args[i + 1]
+      if next != "baseline" && next != "target" {
+        fail("invalid --profile value, expected 'baseline' or 'target'")
+      }
+      profile = next
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--profile=") is Some(rest) {
+      let value = rest.to_owned()
+      if value != "baseline" && value != "target" {
+        fail("invalid --profile value, expected 'baseline' or 'target'")
+      }
+      profile = value
+      i += 1
+      continue
+    }
+    pass_through_args.push(arg)
+    i += 1
+  }
+  { profile, pass_through_args, }
+}
+
+///|
+fn json_number_field(obj : Map[String, Json], key : String) -> Double raise {
+  match obj.get(key) {
+    Some(Number(n, ..)) => n
+    _ => fail("missing or invalid number field '\{key}'")
+  }
+}
+
+///|
+fn parse_summary(raw : String) -> StressSummary raise {
+  let parsed = @json.parse(raw)
+  guard parsed is Object(root) && root.get("summary") is Some(Object(summary)) else {
+    fail("missing summary object in report")
+  }
+  {
+    fixtures: json_number_field(summary, "fixtures").to_int(),
+    structural_ok: json_number_field(summary, "structuralOk").to_int(),
+    avg_weighted_gap_index: json_number_field(summary, "avgWeightedGapIndex"),
+    avg_major_rank_exact_match_rate: json_number_field(
+      summary, "avgMajorRankExactMatchRate",
+    ),
+    total_major_rank_composition_mismatches: json_number_field(
+      summary, "totalMajorRankCompositionMismatches",
+    ).to_int(),
+    avg_logical_crossing_multiplier: json_number_field(
+      summary, "avgLogicalCrossingMultiplier",
+    ),
+  }
+}
+
+///|
+async fn run_stress(
+  engine : String,
+  json_path : String,
+  pass_through_args : Array[String],
+) -> StressSummary {
+  let official_renderer = if engine == "elk" { "elk" } else { "dagre" }
+  let args : Array[String] = [
+    "run", "scripts/compare_layout_stress.ts", "--local-layout-engine", engine, "--official-flowchart-renderer",
+    official_renderer, "--json", json_path,
+  ]
+  for extra in pass_through_args {
+    args.push(extra)
+  }
+  let result = @process.run("bun", args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stderr = result.stderr_text().trim().to_owned()
+    let stdout = result.stdout_text().trim().to_owned()
+    let parts : Array[String] = ["stress compare failed for engine=\{engine}"]
+    if stderr != "" {
+      parts.push("stderr:\n\{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout:\n\{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  parse_summary(@fs.read_text(json_path))
+}
+
+///|
+fn format_fixed4(value : Double) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * 10000.0).to_int64()
+  let whole = scaled / 10000L
+  let frac = (scaled % 10000L).to_string()
+  let pad = 4 - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+fn push_absolute_failures(
+  failures : Array[String],
+  engine : String,
+  summary : StressSummary,
+  gate : AbsoluteGate,
+) -> Unit {
+  if summary.structural_ok != summary.fixtures {
+    failures.push(
+      "[\{engine}] structural mismatch: structuralOk=\{summary.structural_ok}/\{summary.fixtures}",
+    )
+  }
+  if summary.avg_weighted_gap_index > gate.max_avg_weighted_gap_index {
+    failures.push(
+      "[\{engine}] avgWeightedGapIndex \{format_fixed4(summary.avg_weighted_gap_index)} > \{format_fixed4(gate.max_avg_weighted_gap_index)}",
+    )
+  }
+  if summary.avg_major_rank_exact_match_rate <
+    gate.min_avg_major_rank_exact_match_rate {
+    failures.push(
+      "[\{engine}] avgMajorRankExactMatchRate \{format_fixed4(summary.avg_major_rank_exact_match_rate)} < \{format_fixed4(gate.min_avg_major_rank_exact_match_rate)}",
+    )
+  }
+  if summary.total_major_rank_composition_mismatches >
+    gate.max_total_major_rank_composition_mismatches {
+    failures.push(
+      "[\{engine}] totalMajorRankCompositionMismatches \{summary.total_major_rank_composition_mismatches} > \{gate.max_total_major_rank_composition_mismatches}",
+    )
+  }
+  if summary.avg_logical_crossing_multiplier >
+    gate.max_avg_logical_crossing_multiplier {
+    failures.push(
+      "[\{engine}] avgLogicalCrossingMultiplier \{format_fixed4(summary.avg_logical_crossing_multiplier)} > \{format_fixed4(gate.max_avg_logical_crossing_multiplier)}",
+    )
+  }
+}
+
+///|
+fn push_delta_failures(
+  failures : Array[String],
+  engine : String,
+  baseline : StressSummary,
+  current : StressSummary,
+  gate : DeltaGate,
+) -> Unit {
+  let weighted_gap_increase = current.avg_weighted_gap_index -
+    baseline.avg_weighted_gap_index
+  if weighted_gap_increase > gate.max_avg_weighted_gap_index_increase {
+    failures.push(
+      "[\{engine}] avgWeightedGapIndex increase \{format_fixed4(weighted_gap_increase)} > \{format_fixed4(gate.max_avg_weighted_gap_index_increase)}",
+    )
+  }
+
+  let rank_exact_drop = baseline.avg_major_rank_exact_match_rate -
+    current.avg_major_rank_exact_match_rate
+  if rank_exact_drop > gate.max_avg_major_rank_exact_match_rate_drop {
+    failures.push(
+      "[\{engine}] avgMajorRankExactMatchRate drop \{format_fixed4(rank_exact_drop)} > \{format_fixed4(gate.max_avg_major_rank_exact_match_rate_drop)}",
+    )
+  }
+
+  let composition_increase = current.total_major_rank_composition_mismatches -
+    baseline.total_major_rank_composition_mismatches
+  if composition_increase >
+    gate.max_total_major_rank_composition_mismatches_increase {
+    failures.push(
+      "[\{engine}] totalMajorRankCompositionMismatches increase \{composition_increase} > \{gate.max_total_major_rank_composition_mismatches_increase}",
+    )
+  }
+
+  let logical_multiplier_increase = current.avg_logical_crossing_multiplier -
+    baseline.avg_logical_crossing_multiplier
+  if logical_multiplier_increase >
+    gate.max_avg_logical_crossing_multiplier_increase {
+    failures.push(
+      "[\{engine}] avgLogicalCrossingMultiplier increase \{format_fixed4(logical_multiplier_increase)} > \{format_fixed4(gate.max_avg_logical_crossing_multiplier_increase)}",
+    )
+  }
+}
+
+///|
+fn print_summary(
+  engine : String,
+  baseline : StressSummary,
+  current : StressSummary,
+) -> Unit {
+  println("\n[\{engine}]")
+  println(
+    "fixtures=\{current.fixtures} structural_ok=\{current.structural_ok}/\{current.fixtures}",
+  )
+  println(
+    "avg_weighted_gap_index baseline=\{format_fixed4(baseline.avg_weighted_gap_index)} current=\{format_fixed4(current.avg_weighted_gap_index)} delta=\{format_fixed4(current.avg_weighted_gap_index - baseline.avg_weighted_gap_index)}",
+  )
+  println(
+    "avg_major_rank_exact_match_rate baseline=\{format_fixed4(baseline.avg_major_rank_exact_match_rate)} current=\{format_fixed4(current.avg_major_rank_exact_match_rate)} delta=\{format_fixed4(current.avg_major_rank_exact_match_rate - baseline.avg_major_rank_exact_match_rate)}",
+  )
+  println(
+    "total_major_rank_composition_mismatches baseline=\{baseline.total_major_rank_composition_mismatches} current=\{current.total_major_rank_composition_mismatches} delta=\{current.total_major_rank_composition_mismatches - baseline.total_major_rank_composition_mismatches}",
+  )
+  println(
+    "avg_logical_crossing_multiplier baseline=\{format_fixed4(baseline.avg_logical_crossing_multiplier)} current=\{format_fixed4(current.avg_logical_crossing_multiplier)} delta=\{format_fixed4(current.avg_logical_crossing_multiplier - baseline.avg_logical_crossing_multiplier)}",
+  )
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let cli_args : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  let options = parse_args(cli_args)
+  let temp_root = @fs.tmpdir(prefix="mermaid-layout-parity-gates-")
+
+  let engines : Array[String] = ["dagre-parity", "elk"]
+  let current_reports : Map[String, StressSummary] = Map([])
+  let baseline_reports : Map[String, StressSummary] = Map([])
+  for engine in engines {
+    baseline_reports[engine] = parse_summary(
+      @fs.read_text(baseline_report_path(engine)),
+    )
+    let out_path = "\{temp_root}/\{engine}.json"
+    current_reports[engine] = run_stress(
+      engine,
+      out_path,
+      options.pass_through_args,
+    )
+  }
+
+  let failures : Array[String] = []
+  println("profile=\{options.profile}")
+  for engine in engines {
+    let baseline_summary = baseline_reports[engine]
+    let current_summary = current_reports[engine]
+    print_summary(engine, baseline_summary, current_summary)
+    push_absolute_failures(
+      failures,
+      engine,
+      current_summary,
+      absolute_gate(options.profile, engine),
+    )
+    push_delta_failures(
+      failures,
+      engine,
+      baseline_summary,
+      current_summary,
+      delta_gate(options.profile, engine),
+    )
+  }
+
+  if !failures.is_empty() {
+    @stdio.stderr.write(@utf8.encode("\nParity gates failed:\n"))
+    for item in failures {
+      @stdio.stderr.write(@utf8.encode("- \{item}\n"))
+    }
+    @env.exit(1)
+  }
+  println("\nParity gates passed.")
+}

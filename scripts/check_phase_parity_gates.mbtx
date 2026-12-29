@@ -1,0 +1,745 @@
+----
+import {
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/double",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Phase-level parity gates for dagre order traces and elk layered pipeline traces.
+///
+/// Usage:
+///   moon run scripts/check_phase_parity_gates.mbtx
+
+///|
+let stress_fixtures : Array[String] = [
+  "fixtures/layout_stress_001_dense_dag.mmd", "fixtures/layout_stress_002_feedback_mesh.mmd",
+  "fixtures/layout_stress_003_subgraph_bridges.mmd", "fixtures/layout_stress_004_fanin_fanout.mmd",
+  "fixtures/layout_stress_005_long_span_backjumps.mmd", "fixtures/layout_stress_006_nested_bridge_loops.mmd",
+  "fixtures/layout_stress_007_dependency_weave.mmd", "fixtures/layout_stress_008_hyper_weave_pipeline.mmd",
+  "fixtures/layout_stress_009_nested_ring_bridges.mmd", "fixtures/layout_stress_010_bipartite_crossfire.mmd",
+  "fixtures/layout_stress_011_feedback_lattice.mmd", "fixtures/layout_stress_012_interleaved_subgraph_feedback.mmd",
+  "fixtures/layout_stress_013_rl_dual_scc_weave.mmd",
+]
+
+///|
+struct ElkCaseMetrics {
+  mut seed_strategy : String
+  mut composition_mismatch : Int32?
+  mut force_model_order_composition_mismatch : Int32?
+}
+
+///|
+async fn run_or_throw(cmd : String, args : Array[String]) -> String {
+  let result = @process.run(cmd, args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stdout = result.stdout_text().trim().to_owned()
+    let stderr = result.stderr_text().trim().to_owned()
+    let joined = args.join(" ")
+    let parts : Array[String] = ["command failed: \{cmd} \{joined}"]
+    if stderr != "" {
+      parts.push("stderr:\n\{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout:\n\{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  result.stdout_text()
+}
+
+///|
+fn split_lines(stdout : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw in stdout.split("\n") {
+    let trimmed = raw.trim().to_owned()
+    if trimmed != "" {
+      out.push(trimmed)
+    }
+  }
+  out
+}
+
+///|
+fn require_line(
+  lines : Array[String],
+  prefix : String,
+  msg : String,
+) -> String raise {
+  for line in lines {
+    if line.has_prefix(prefix) {
+      return line
+    }
+  }
+  fail(msg)
+}
+
+///|
+fn parse_ratio(
+  line : String,
+  prefix : String,
+  err_label : String,
+) -> (Int32, Int32) raise {
+  guard line.strip_prefix(prefix) is Some(rest) else {
+    fail("invalid \{err_label} format: \{line}")
+  }
+  let raw = rest.to_owned()
+  match raw.find("/") {
+    None => fail("invalid \{err_label} format: \{line}")
+    Some(idx) => {
+      let left = @string.parse_int(raw[:idx].to_owned(), radix=10) catch {
+        _ => fail("invalid \{err_label} counters: \{line}")
+      }
+      let right = @string.parse_int(raw[idx + 1:].to_owned(), radix=10) catch {
+        _ => fail("invalid \{err_label} counters: \{line}")
+      }
+      (left, right)
+    }
+  }
+}
+
+///|
+fn parse_int_prefixed(
+  line : String,
+  prefix : String,
+  err_label : String,
+) -> Int32 raise {
+  guard line.strip_prefix(prefix) is Some(rest) else {
+    fail("invalid \{err_label} format: \{line}")
+  }
+  @string.parse_int(rest.to_owned(), radix=10) catch {
+    _ => fail("invalid \{err_label} value: \{line}")
+  }
+}
+
+///|
+fn parse_double_prefixed(
+  line : String,
+  prefix : String,
+  err_label : String,
+) -> Double raise {
+  guard line.strip_prefix(prefix) is Some(rest) else {
+    fail("invalid \{err_label} format: \{line}")
+  }
+  let v = @string.parse_double(rest.to_owned()) catch {
+    _ => fail("invalid \{err_label} value: \{line}")
+  }
+  if v.is_nan() || v.is_inf() {
+    fail("invalid \{err_label} value: \{line}")
+  }
+  v
+}
+
+///|
+fn format_fixed(value : Double, digits : Int32) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let mut scale_i = 1L
+  for _ in 0..<digits {
+    scale_i *= 10L
+  }
+  let scale_d = scale_i.to_double()
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * scale_d).to_int64()
+  let whole = scaled / scale_i
+  let frac = (scaled % scale_i).to_string()
+  let pad = digits - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+fn split_ws(line : String) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for ch in line {
+    if ch == ' ' || ch == '\t' {
+      let s = buf.to_string()
+      if s != "" {
+        out.push(s)
+        buf.reset()
+      }
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  let tail = buf.to_string()
+  if tail != "" {
+    out.push(tail)
+  }
+  out
+}
+
+///|
+fn parse_header_name(line : String) -> String? {
+  guard line.strip_prefix("===") is Some(after_open) else { return None }
+  guard after_open.strip_suffix("===") is Some(inner) else { return None }
+  let trimmed = inner.trim().to_owned()
+  if trimmed == "" {
+    None
+  } else {
+    Some(trimmed)
+  }
+}
+
+///|
+fn validate_json_array(raw : String, key : String) -> Unit raise {
+  let parsed = @json.parse(raw) catch {
+    err => fail("invalid \{key} payload: \{raw} (\{err})")
+  }
+  guard parsed is Array(_) else { fail("invalid \{key} payload: \{raw}") }
+}
+
+///|
+async fn check_dagre_trace_gate() -> Unit {
+  let stdout = run_or_throw("moon", [
+    "run", "scripts/compare_dagre_order_trace.mbtx",
+  ])
+  let lines = split_lines(stdout)
+  let expected : Array[String] = ["PASS case1", "PASS case2", "PASS case3"]
+  if lines.length() != expected.length() {
+    fail(
+      "dagre trace gate expected \{expected.length()} lines, got \{lines.length()}",
+    )
+  }
+  for i in 0..<expected.length() {
+    if lines[i] != expected[i] {
+      fail(
+        "dagre trace gate mismatch at line \{i}: expected '\{expected[i]}', got '\{lines[i]}'",
+      )
+    }
+  }
+}
+
+///|
+async fn check_elk_rank_layer_gate() -> Unit {
+  let stdout = run_or_throw("bun", ["run", "scripts/compare_elk_rank_layers.ts"])
+  let lines = split_lines(stdout)
+  let by_case : Map[String, ElkCaseMetrics] = Map([])
+  let mut current_case : String? = None
+
+  for line in lines {
+    if parse_header_name(line) is Some(name) {
+      current_case = Some(name)
+      by_case[name] = {
+        seed_strategy: "",
+        composition_mismatch: None,
+        force_model_order_composition_mismatch: None,
+      }
+      continue
+    }
+    guard current_case is Some(case_name) else { continue }
+    let metrics = by_case[case_name]
+    if line.strip_prefix("seed_strategy=") is Some(rest) {
+      metrics.seed_strategy = rest.to_owned()
+      continue
+    }
+    if line.strip_prefix("upstream_layers=") is Some(rest) {
+      validate_json_array(rest.to_owned(), "upstream_layers(\{case_name})")
+      continue
+    }
+    if line.strip_prefix("upstream_layers_force_model_order=") is Some(rest) {
+      validate_json_array(
+        rest.to_owned(),
+        "upstream_layers_force_model_order(\{case_name})",
+      )
+      continue
+    }
+    if line.strip_prefix("local_rank_layers=") is Some(rest) {
+      validate_json_array(rest.to_owned(), "local_rank_layers(\{case_name})")
+      continue
+    }
+    let tokens = split_ws(line)
+    if tokens.length() == 4 &&
+      tokens[0].has_prefix("shared=") &&
+      tokens[3].has_prefix("composition_mismatch=") {
+      metrics.composition_mismatch = Some(
+        parse_int_prefixed(
+          tokens[3],
+          "composition_mismatch=",
+          "composition_mismatch",
+        ),
+      )
+      continue
+    }
+    if tokens.length() == 4 &&
+      tokens[0].has_prefix("force_model_order_shared=") &&
+      tokens[3].has_prefix("force_model_order_composition_mismatch=") {
+      metrics.force_model_order_composition_mismatch = Some(
+        parse_int_prefixed(
+          tokens[3],
+          "force_model_order_composition_mismatch=",
+          "force_model_order_composition_mismatch",
+        ),
+      )
+      continue
+    }
+  }
+
+  let expected_cases : Array[(String, Int32, Int32)] = [
+    ("fanout", 1, 1),
+    ("feedback_mesh", 1, 1),
+    ("long_span", 1, 0),
+  ]
+  for entry in expected_cases {
+    let (case_name, exp_mismatch, exp_force_mismatch) = entry
+    let metrics = match by_case.get(case_name) {
+      Some(m) => m
+      None => fail("elk rank layer gate missing case '\{case_name}'")
+    }
+    if metrics.seed_strategy != "native-feedback" {
+      fail(
+        "elk rank layer gate case=\{case_name} seed_strategy expected native-feedback, got \{metrics.seed_strategy}",
+      )
+    }
+    if metrics.composition_mismatch != Some(exp_mismatch) {
+      let got = match metrics.composition_mismatch {
+        Some(v) => v.to_string()
+        None => "NaN"
+      }
+      fail(
+        "elk rank layer gate case=\{case_name} composition_mismatch expected \{exp_mismatch}, got \{got}",
+      )
+    }
+    if metrics.force_model_order_composition_mismatch !=
+      Some(exp_force_mismatch) {
+      let got = match metrics.force_model_order_composition_mismatch {
+        Some(v) => v.to_string()
+        None => "NaN"
+      }
+      fail(
+        "elk rank layer gate case=\{case_name} force_model_order_composition_mismatch expected \{exp_force_mismatch}, got \{got}",
+      )
+    }
+  }
+}
+
+///|
+async fn check_elk_cycle_orientation_gate() -> Unit {
+  let args : Array[String] = ["run", "scripts/compare_elk_cycle_orientation.ts"]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let line = require_line(
+    lines, "total_mismatch=", "elk cycle-orientation gate missing total_mismatch summary line",
+  )
+  let (mismatched, comparable) = parse_ratio(
+    line, "total_mismatch=", "elk cycle-orientation gate",
+  )
+  if mismatched != 0 {
+    fail(
+      "elk cycle-orientation gate expected 0 mismatches, got \{mismatched}/\{comparable}",
+    )
+  }
+}
+
+///|
+async fn check_elk_sort_by_input_model_gate() -> Unit {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_sort_by_input_model.ts",
+  ]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let (order_mismatched, order_comparable) = parse_ratio(
+    require_line(
+      lines, "total_order_mismatch=", "elk sort-by-input-model gate missing total_order_mismatch summary line",
+    ),
+    "total_order_mismatch=",
+    "elk sort-by-input-model order",
+  )
+  if order_comparable <= 0 {
+    fail("elk sort-by-input-model gate invalid order denominator")
+  }
+  let (comp_mismatched, comp_comparable) = parse_ratio(
+    require_line(
+      lines, "total_composition_mismatch=", "elk sort-by-input-model gate missing total_composition_mismatch summary line",
+    ),
+    "total_composition_mismatch=",
+    "elk sort-by-input-model composition",
+  )
+  if comp_comparable <= 0 {
+    fail("elk sort-by-input-model gate invalid composition denominator")
+  }
+  if order_mismatched > 0 {
+    fail(
+      "elk sort-by-input-model gate expected order mismatches <= 0, got \{order_mismatched}/\{order_comparable}",
+    )
+  }
+  if comp_mismatched > 0 {
+    fail(
+      "elk sort-by-input-model gate expected composition mismatches <= 0, got \{comp_mismatched}/\{comp_comparable}",
+    )
+  }
+}
+
+///|
+async fn check_elk_sort_by_input_port_order_gate() -> Unit {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_sort_by_input_ports.ts",
+  ]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let (mismatched, comparable) = parse_ratio(
+    require_line(
+      lines, "total_port_order_mismatch_slots=", "elk sort-by-input port-order gate missing total_port_order_mismatch_slots summary line",
+    ),
+    "total_port_order_mismatch_slots=",
+    "elk sort-by-input port-order",
+  )
+  if comparable <= 0 {
+    fail("elk sort-by-input port-order gate invalid denominator")
+  }
+  if mismatched > 0 {
+    fail(
+      "elk sort-by-input port-order gate expected mismatches <= 0, got \{mismatched}/\{comparable}",
+    )
+  }
+}
+
+///|
+async fn check_elk_placement_major_gate() -> Unit {
+  let args : Array[String] = ["run", "scripts/compare_elk_placement_major.ts"]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let total_layer_mismatch = parse_int_prefixed(
+    require_line(
+      lines, "total_layer_mismatch=", "elk placement-major gate missing total_layer_mismatch summary line",
+    ),
+    "total_layer_mismatch=",
+    "elk placement-major mismatch",
+  )
+  let avg_inversion_rate = parse_double_prefixed(
+    require_line(
+      lines, "avg_inversion_rate=", "elk placement-major gate missing avg_inversion_rate summary line",
+    ),
+    "avg_inversion_rate=",
+    "elk placement-major inversion",
+  )
+  let max_allowed_inversion = 0.031
+  if total_layer_mismatch > 0 {
+    fail(
+      "elk placement-major gate expected total_layer_mismatch <= 0, got \{total_layer_mismatch}",
+    )
+  }
+  if avg_inversion_rate > max_allowed_inversion {
+    fail(
+      "elk placement-major gate expected avg_inversion_rate <= \{format_fixed(max_allowed_inversion, 4)}, got \{format_fixed(avg_inversion_rate, 4)}",
+    )
+  }
+}
+
+///|
+async fn check_elk_crossing_rank_order_gate() -> Unit {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_crossing_rank_order.ts",
+  ]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let fixture_order_mismatch : Map[String, Int32] = Map([])
+  let mut current_fixture : String? = None
+  for line in lines {
+    if parse_header_name(line) is Some(name) {
+      current_fixture = Some(name)
+      continue
+    }
+    guard current_fixture is Some(fixture) else { continue }
+    let tokens = split_ws(line)
+    if tokens.length() == 2 &&
+      tokens[0].has_prefix("order_mismatch_layers=") &&
+      tokens[1].has_prefix("composition_mismatch_layers=") {
+      fixture_order_mismatch[fixture] = parse_int_prefixed(
+        tokens[0],
+        "order_mismatch_layers=",
+        "order_mismatch_layers",
+      )
+    }
+  }
+
+  let (order_mismatch, order_comparable) = parse_ratio(
+    require_line(
+      lines, "total_order_mismatch=", "elk crossing-rank gate missing total_order_mismatch summary line",
+    ),
+    "total_order_mismatch=",
+    "elk crossing-rank order",
+  )
+  if order_comparable <= 0 {
+    fail("elk crossing-rank gate invalid order denominator")
+  }
+  let (comp_mismatch, comp_comparable) = parse_ratio(
+    require_line(
+      lines, "total_composition_mismatch=", "elk crossing-rank gate missing total_composition_mismatch summary line",
+    ),
+    "total_composition_mismatch=",
+    "elk crossing-rank composition",
+  )
+  if comp_comparable <= 0 {
+    fail("elk crossing-rank gate invalid composition denominator")
+  }
+  let avg_displacement = parse_double_prefixed(
+    require_line(
+      lines, "avg_displacement=", "elk crossing-rank gate missing avg_displacement summary line",
+    ),
+    "avg_displacement=",
+    "elk crossing-rank avg_displacement",
+  )
+  let avg_exact_order_match_rate = parse_double_prefixed(
+    require_line(
+      lines, "avg_exact_order_match_rate=", "elk crossing-rank gate missing avg_exact_order_match_rate summary line",
+    ),
+    "avg_exact_order_match_rate=",
+    "elk crossing-rank avg_exact_order_match_rate",
+  )
+  let avg_order_displacement = parse_double_prefixed(
+    require_line(
+      lines, "avg_order_displacement=", "elk crossing-rank gate missing avg_order_displacement summary line",
+    ),
+    "avg_order_displacement=",
+    "elk crossing-rank avg_order_displacement",
+  )
+
+  let max_allowed_order_mismatch = 34
+  let max_allowed_comp_mismatch = 0
+  let max_allowed_avg_disp = 0.0
+  let min_allowed_exact_rate = 0.703
+  let max_allowed_order_disp = 0.436
+
+  let max_by_fixture : Map[String, Int32] = Map([
+    ("fixtures/layout_stress_001_dense_dag.mmd", 1),
+    ("fixtures/layout_stress_002_feedback_mesh.mmd", 0),
+    ("fixtures/layout_stress_003_subgraph_bridges.mmd", 3),
+    ("fixtures/layout_stress_004_fanin_fanout.mmd", 4),
+    ("fixtures/layout_stress_005_long_span_backjumps.mmd", 2),
+    ("fixtures/layout_stress_006_nested_bridge_loops.mmd", 4),
+    ("fixtures/layout_stress_007_dependency_weave.mmd", 5),
+    ("fixtures/layout_stress_008_hyper_weave_pipeline.mmd", 2),
+    ("fixtures/layout_stress_009_nested_ring_bridges.mmd", 4),
+    ("fixtures/layout_stress_010_bipartite_crossfire.mmd", 0),
+    ("fixtures/layout_stress_011_feedback_lattice.mmd", 1),
+    ("fixtures/layout_stress_012_interleaved_subgraph_feedback.mmd", 7),
+    ("fixtures/layout_stress_013_rl_dual_scc_weave.mmd", 1),
+  ])
+
+  if order_mismatch > max_allowed_order_mismatch {
+    fail(
+      "elk crossing-rank gate expected order mismatches <= \{max_allowed_order_mismatch}, got \{order_mismatch}/\{order_comparable}",
+    )
+  }
+  if comp_mismatch > max_allowed_comp_mismatch {
+    fail(
+      "elk crossing-rank gate expected composition mismatches <= \{max_allowed_comp_mismatch}, got \{comp_mismatch}/\{comp_comparable}",
+    )
+  }
+  if avg_displacement > max_allowed_avg_disp {
+    fail(
+      "elk crossing-rank gate expected avg_displacement <= \{format_fixed(max_allowed_avg_disp, 4)}, got \{format_fixed(avg_displacement, 4)}",
+    )
+  }
+  if avg_exact_order_match_rate < min_allowed_exact_rate {
+    fail(
+      "elk crossing-rank gate expected avg_exact_order_match_rate >= \{format_fixed(min_allowed_exact_rate, 4)}, got \{format_fixed(avg_exact_order_match_rate, 4)}",
+    )
+  }
+  if avg_order_displacement > max_allowed_order_disp {
+    fail(
+      "elk crossing-rank gate expected avg_order_displacement <= \{format_fixed(max_allowed_order_disp, 4)}, got \{format_fixed(avg_order_displacement, 4)}",
+    )
+  }
+  for fixture in stress_fixtures {
+    let expected = match max_by_fixture.get(fixture) {
+      Some(v) => v
+      None =>
+        fail("elk crossing-rank gate missing fixture threshold for \{fixture}")
+    }
+    let actual = match fixture_order_mismatch.get(fixture) {
+      Some(v) => v
+      None =>
+        fail("elk crossing-rank gate missing fixture report for \{fixture}")
+    }
+    if actual > expected {
+      fail(
+        "elk crossing-rank gate fixture=\{fixture} expected order_mismatch_layers <= \{expected}, got \{actual}",
+      )
+    }
+  }
+}
+
+///|
+async fn check_elk_crossing_phase_trace_gate() -> Unit {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_crossing_phase_trace.ts",
+  ]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let (post_sweep_order_mismatch, _) = parse_ratio(
+    require_line(
+      lines, "post_sweep_total_order_mismatch=", "elk crossing-phase gate missing summary lines",
+    ),
+    "post_sweep_total_order_mismatch=",
+    "elk crossing-phase post_sweep_order",
+  )
+  let (final_order_mismatch, _) = parse_ratio(
+    require_line(
+      lines, "final_total_order_mismatch=", "elk crossing-phase gate missing summary lines",
+    ),
+    "final_total_order_mismatch=",
+    "elk crossing-phase final_order",
+  )
+  let (post_sweep_comp_mismatch, _) = parse_ratio(
+    require_line(
+      lines, "post_sweep_total_composition_mismatch=", "elk crossing-phase gate missing summary lines",
+    ),
+    "post_sweep_total_composition_mismatch=",
+    "elk crossing-phase post_sweep_comp",
+  )
+  let (final_comp_mismatch, _) = parse_ratio(
+    require_line(
+      lines, "final_total_composition_mismatch=", "elk crossing-phase gate missing summary lines",
+    ),
+    "final_total_composition_mismatch=",
+    "elk crossing-phase final_comp",
+  )
+  let final_exact_order_match_rate = parse_double_prefixed(
+    require_line(
+      lines, "final_avg_exact_order_match_rate=", "elk crossing-phase gate missing summary lines",
+    ),
+    "final_avg_exact_order_match_rate=",
+    "elk crossing-phase final_exact_order_match_rate",
+  )
+  let final_order_displacement = parse_double_prefixed(
+    require_line(
+      lines, "final_avg_order_displacement=", "elk crossing-phase gate missing summary lines",
+    ),
+    "final_avg_order_displacement=",
+    "elk crossing-phase final_order_displacement",
+  )
+
+  if post_sweep_order_mismatch > 39 {
+    fail(
+      "elk crossing-phase gate expected post_sweep_total_order_mismatch <= 39, got \{post_sweep_order_mismatch}",
+    )
+  }
+  if final_order_mismatch > 34 {
+    fail(
+      "elk crossing-phase gate expected final_total_order_mismatch <= 34, got \{final_order_mismatch}",
+    )
+  }
+  if post_sweep_comp_mismatch > 0 {
+    fail(
+      "elk crossing-phase gate expected post_sweep_total_composition_mismatch <= 0, got \{post_sweep_comp_mismatch}",
+    )
+  }
+  if final_comp_mismatch > 0 {
+    fail(
+      "elk crossing-phase gate expected final_total_composition_mismatch <= 0, got \{final_comp_mismatch}",
+    )
+  }
+  if final_exact_order_match_rate < 0.703 {
+    fail(
+      "elk crossing-phase gate expected final_avg_exact_order_match_rate >= 0.703, got \{format_fixed(final_exact_order_match_rate, 4)}",
+    )
+  }
+  if final_order_displacement > 0.436 {
+    fail(
+      "elk crossing-phase gate expected final_avg_order_displacement <= 0.436, got \{format_fixed(final_order_displacement, 4)}",
+    )
+  }
+}
+
+///|
+async fn check_elk_crossing_candidate_selection_gate() -> Unit {
+  let lines = split_lines(
+    run_or_throw("bun", ["run", "scripts/report_elk_crossing_candidate_gap.ts"]),
+  )
+  let mismatch_line = require_line(
+    lines, "candidate_order_mismatch ", "elk crossing-candidate gate missing summary lines",
+  )
+  let selection_gap_line = require_line(
+    lines, "selection_gap_total=", "elk crossing-candidate gate missing summary lines",
+  )
+  let selected_equals_oracle_line = require_line(
+    lines, "selected_equals_oracle=", "elk crossing-candidate gate missing summary lines",
+  )
+
+  let tokens = split_ws(mismatch_line)
+  if tokens.length() != 6 ||
+    tokens[0] != "candidate_order_mismatch" ||
+    !tokens[4].has_prefix("selected=") ||
+    !tokens[5].has_prefix("oracle=") {
+    fail("elk crossing-candidate gate failed to parse summary lines")
+  }
+  let selected_mismatch = parse_int_prefixed(
+    tokens[4],
+    "selected=",
+    "elk crossing-candidate selected",
+  )
+  let oracle_mismatch = parse_int_prefixed(
+    tokens[5],
+    "oracle=",
+    "elk crossing-candidate oracle",
+  )
+  let selection_gap_total = parse_int_prefixed(
+    selection_gap_line, "selection_gap_total=", "elk crossing-candidate selection_gap_total",
+  )
+  let (selected_equals_oracle, fixture_count) = parse_ratio(
+    selected_equals_oracle_line, "selected_equals_oracle=", "elk crossing-candidate selected_equals_oracle",
+  )
+
+  if selected_mismatch > 33 {
+    fail(
+      "elk crossing-candidate gate expected selected mismatch <= 33, got \{selected_mismatch}",
+    )
+  }
+  if selection_gap_total > 1 {
+    fail(
+      "elk crossing-candidate gate expected selection_gap_total <= 1, got \{selection_gap_total}",
+    )
+  }
+  if selected_equals_oracle < 12 {
+    fail(
+      "elk crossing-candidate gate expected selected_equals_oracle >= 12/\{fixture_count}, got \{selected_equals_oracle}/\{fixture_count}",
+    )
+  }
+  if oracle_mismatch > selected_mismatch {
+    fail(
+      "elk crossing-candidate gate expected oracle mismatch <= selected mismatch, got oracle=\{oracle_mismatch} selected=\{selected_mismatch}",
+    )
+  }
+}
+
+///|
+fn main {
+  check_dagre_trace_gate()
+  check_elk_rank_layer_gate()
+  check_elk_cycle_orientation_gate()
+  check_elk_sort_by_input_model_gate()
+  check_elk_sort_by_input_port_order_gate()
+  check_elk_placement_major_gate()
+  check_elk_crossing_rank_order_gate()
+  check_elk_crossing_phase_trace_gate()
+  check_elk_crossing_candidate_selection_gate()
+  println("Phase parity gates passed.")
+}

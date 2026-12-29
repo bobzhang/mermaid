@@ -1,0 +1,749 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/double",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Evaluate ELK crossing strategy combinations against upstream on stress fixtures.
+///
+/// The report combines:
+/// - crossing phase trace parity (intermediate output)
+/// - end-to-end layout quality summary
+///
+/// Usage:
+///   moon run scripts/report_elk_crossing_strategy_grid.mbtx
+///   moon run scripts/report_elk_crossing_strategy_grid.mbtx -- --skip-end-to-end
+///   moon run scripts/report_elk_crossing_strategy_grid.mbtx -- --trials 1,5 --passes 4,6 --kernels default,neighbor-mean,neighbor-median,edge-slot,port-rank --policies default,objective-improves
+///   moon run scripts/report_elk_crossing_strategy_grid.mbtx -- --profiles default,none
+
+///|
+struct CliOptions {
+  trials : Array[Int32]
+  passes : Array[Int32]
+  kernels : Array[String]
+  policies : Array[String]
+  profiles : Array[String]
+  skip_end_to_end : Bool
+}
+
+///|
+struct CrossingSummary {
+  final_order_mismatch : Int32
+  final_order_comparable : Int32
+  final_composition_mismatch : Int32
+  final_composition_comparable : Int32
+  final_avg_exact_order_match_rate : Double
+  final_avg_order_displacement : Double
+}
+
+///|
+struct EndToEndSummary {
+  avg_weighted_gap_index : Double
+  avg_logical_crossing_multiplier : Double
+  total_major_rank_composition_mismatches : Int32
+  structural_ok : Int32
+  fixtures : Int32
+}
+
+///|
+struct CandidateResult {
+  trial_count : Int32
+  sweep_pass_count : Int32
+  sweep_kernel : String
+  trial_policy : String
+  local_refinement_profile : String
+  crossing : CrossingSummary
+  end_to_end : EndToEndSummary?
+}
+
+///|
+async fn run_or_throw(cmd : String, args : Array[String]) -> String {
+  let result = @process.run(cmd, args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stdout = result.stdout_text().trim().to_owned()
+    let stderr = result.stderr_text().trim().to_owned()
+    let joined = args.join(" ")
+    let parts : Array[String] = ["command failed: \{cmd} \{joined}"]
+    if stderr != "" {
+      parts.push("stderr:\n\{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout:\n\{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  result.stdout_text()
+}
+
+///|
+fn parse_csv_positive_ints(raw : String, flag : String) -> Array[Int32] raise {
+  let seen : Map[Int32, Bool] = Map([])
+  let parsed : Array[Int32] = []
+  for item in raw.split(",") {
+    let trimmed = item.trim().to_owned()
+    if trimmed == "" {
+      continue
+    }
+    let n = @string.parse_int(trimmed, radix=10) catch {
+      _ => fail("invalid \{flag} value: \{trimmed}")
+    }
+    if n <= 0 {
+      fail("invalid \{flag} value: \{trimmed}")
+    }
+    if !seen.contains(n) {
+      seen[n] = true
+      parsed.push(n)
+    }
+  }
+  if parsed.is_empty() {
+    fail("empty \{flag} list")
+  }
+  parsed
+}
+
+///|
+fn parse_kernel_csv(raw : String) -> Array[String] raise {
+  let seen : Map[String, Bool] = Map([])
+  let parsed : Array[String] = []
+  for item in raw.split(",") {
+    let value = item.trim().to_owned().to_lower()
+    if value == "" {
+      continue
+    }
+    if value != "default" &&
+      value != "neighbor-mean" &&
+      value != "neighbor-median" &&
+      value != "edge-slot" &&
+      value != "port-rank" {
+      fail("invalid --kernels value: \{value}")
+    }
+    if !seen.contains(value) {
+      seen[value] = true
+      parsed.push(value)
+    }
+  }
+  if parsed.is_empty() {
+    fail("empty --kernels list")
+  }
+  parsed
+}
+
+///|
+fn parse_policy_csv(raw : String) -> Array[String] raise {
+  let seen : Map[String, Bool] = Map([])
+  let parsed : Array[String] = []
+  for item in raw.split(",") {
+    let value = item.trim().to_owned().to_lower()
+    if value == "" {
+      continue
+    }
+    if value != "default" &&
+      value != "pass-changes" &&
+      value != "objective-improves" {
+      fail("invalid --policies value: \{value}")
+    }
+    if !seen.contains(value) {
+      seen[value] = true
+      parsed.push(value)
+    }
+  }
+  if parsed.is_empty() {
+    fail("empty --policies list")
+  }
+  parsed
+}
+
+///|
+fn parse_profile_csv(raw : String) -> Array[String] raise {
+  let seen : Map[String, Bool] = Map([])
+  let parsed : Array[String] = []
+  for item in raw.split(",") {
+    let value = item.trim().to_owned().to_lower()
+    if value == "" {
+      continue
+    }
+    if value != "default" &&
+      value != "none" &&
+      value != "adjacent-swap" &&
+      value != "rank-permutation" &&
+      value != "adjacent-swap-then-rank-permutation" {
+      fail("invalid --profiles value: \{value}")
+    }
+    if !seen.contains(value) {
+      seen[value] = true
+      parsed.push(value)
+    }
+  }
+  if parsed.is_empty() {
+    fail("empty --profiles list")
+  }
+  parsed
+}
+
+///|
+fn parse_cli_options(args : Array[String]) -> CliOptions raise {
+  let mut trials : Array[Int32] = [1, 2, 5]
+  let mut passes : Array[Int32] = [4, 5, 6]
+  let mut kernels : Array[String] = ["default", "neighbor-median", "edge-slot"]
+  let mut policies : Array[String] = ["default", "objective-improves"]
+  let mut profiles : Array[String] = ["default"]
+  let mut skip_end_to_end = false
+
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--trials" {
+      if i + 1 >= args.length() {
+        fail("missing value after --trials")
+      }
+      trials = parse_csv_positive_ints(args[i + 1], "--trials")
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--trials=") is Some(rest) {
+      trials = parse_csv_positive_ints(rest.to_owned(), "--trials")
+      i += 1
+      continue
+    }
+    if arg == "--passes" {
+      if i + 1 >= args.length() {
+        fail("missing value after --passes")
+      }
+      passes = parse_csv_positive_ints(args[i + 1], "--passes")
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--passes=") is Some(rest) {
+      passes = parse_csv_positive_ints(rest.to_owned(), "--passes")
+      i += 1
+      continue
+    }
+    if arg == "--kernels" {
+      if i + 1 >= args.length() {
+        fail("missing value after --kernels")
+      }
+      kernels = parse_kernel_csv(args[i + 1])
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--kernels=") is Some(rest) {
+      kernels = parse_kernel_csv(rest.to_owned())
+      i += 1
+      continue
+    }
+    if arg == "--policies" {
+      if i + 1 >= args.length() {
+        fail("missing value after --policies")
+      }
+      policies = parse_policy_csv(args[i + 1])
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--policies=") is Some(rest) {
+      policies = parse_policy_csv(rest.to_owned())
+      i += 1
+      continue
+    }
+    if arg == "--profiles" {
+      if i + 1 >= args.length() {
+        fail("missing value after --profiles")
+      }
+      profiles = parse_profile_csv(args[i + 1])
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--profiles=") is Some(rest) {
+      profiles = parse_profile_csv(rest.to_owned())
+      i += 1
+      continue
+    }
+    if arg == "--skip-end-to-end" {
+      skip_end_to_end = true
+      i += 1
+      continue
+    }
+    fail("unknown argument: \{arg}")
+  }
+
+  { trials, passes, kernels, policies, profiles, skip_end_to_end, }
+}
+
+///|
+fn parse_ratio(line : String, prefix : String) -> (Int32, Int32) raise {
+  guard line.strip_prefix(prefix) is Some(rest) else {
+    fail("invalid ratio line for \{prefix}: \{line}")
+  }
+  let raw = rest.to_owned()
+  match raw.find("/") {
+    None => fail("invalid ratio line for \{prefix}: \{line}")
+    Some(idx) => {
+      let left_s = raw[:idx].to_owned()
+      let right_s = raw[idx + 1:].to_owned()
+      let left = @string.parse_int(left_s, radix=10) catch {
+        _ => fail("invalid ratio value for \{prefix}: \{line}")
+      }
+      let right = @string.parse_int(right_s, radix=10) catch {
+        _ => fail("invalid ratio value for \{prefix}: \{line}")
+      }
+      if left < 0 || right <= 0 {
+        fail("invalid ratio value for \{prefix}: \{line}")
+      }
+      (left, right)
+    }
+  }
+}
+
+///|
+fn parse_float_line(line : String, prefix : String) -> Double raise {
+  guard line.strip_prefix(prefix) is Some(rest) else {
+    fail("invalid float line for \{prefix}: \{line}")
+  }
+  let value = @string.parse_double(rest.to_owned()) catch {
+    _ => fail("invalid float line for \{prefix}: \{line}")
+  }
+  if value.is_nan() || value.is_inf() {
+    fail("invalid float line for \{prefix}: \{line}")
+  }
+  value
+}
+
+///|
+fn find_line_with_prefix(lines : Array[String], prefix : String) -> String? {
+  for line in lines {
+    if line.has_prefix(prefix) {
+      return Some(line)
+    }
+  }
+  None
+}
+
+///|
+fn split_non_empty_lines(stdout : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw in stdout.split("\n") {
+    let trimmed = raw.trim().to_owned()
+    if trimmed != "" {
+      out.push(trimmed)
+    }
+  }
+  out
+}
+
+///|
+fn parse_crossing_summary(stdout : String) -> CrossingSummary raise {
+  let lines = split_non_empty_lines(stdout)
+  let final_order_line = match
+    find_line_with_prefix(lines, "final_total_order_mismatch=") {
+    Some(l) => l
+    None => fail("missing final_total_order_mismatch line")
+  }
+  let (final_order_mismatch, final_order_comparable) = parse_ratio(
+    final_order_line, "final_total_order_mismatch=",
+  )
+  let final_comp_line = match
+    find_line_with_prefix(lines, "final_total_composition_mismatch=") {
+    Some(l) => l
+    None => fail("missing final_total_composition_mismatch line")
+  }
+  let (final_composition_mismatch, final_composition_comparable) = parse_ratio(
+    final_comp_line, "final_total_composition_mismatch=",
+  )
+  let final_exact_line = match
+    find_line_with_prefix(lines, "final_avg_exact_order_match_rate=") {
+    Some(l) => l
+    None => fail("missing final_avg_exact_order_match_rate line")
+  }
+  let final_avg_exact_order_match_rate = parse_float_line(
+    final_exact_line, "final_avg_exact_order_match_rate=",
+  )
+  let final_disp_line = match
+    find_line_with_prefix(lines, "final_avg_order_displacement=") {
+    Some(l) => l
+    None => fail("missing final_avg_order_displacement line")
+  }
+  let final_avg_order_displacement = parse_float_line(
+    final_disp_line, "final_avg_order_displacement=",
+  )
+  {
+    final_order_mismatch,
+    final_order_comparable,
+    final_composition_mismatch,
+    final_composition_comparable,
+    final_avg_exact_order_match_rate,
+    final_avg_order_displacement,
+  }
+}
+
+///|
+fn split_ws(line : String) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for ch in line {
+    if ch == ' ' || ch == '\t' {
+      let s = buf.to_string()
+      if s != "" {
+        out.push(s)
+        buf.reset()
+      }
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  let tail = buf.to_string()
+  if tail != "" {
+    out.push(tail)
+  }
+  out
+}
+
+///|
+fn parse_end_to_end_summary(stdout : String) -> EndToEndSummary raise {
+  let lines = split_non_empty_lines(stdout)
+  let structural_line = match find_line_with_prefix(lines, "fixtures=") {
+    Some(l) => l
+    None => fail("missing compare_layout_stress fixtures summary line")
+  }
+  let st_tokens = split_ws(structural_line)
+  if st_tokens.length() != 2 ||
+    !st_tokens[0].has_prefix("fixtures=") ||
+    !st_tokens[1].has_prefix("structural_ok=") {
+    fail("invalid structural summary line: \{structural_line}")
+  }
+  let fixtures = @string.parse_int(st_tokens[0][9:].to_owned(), radix=10) catch {
+    _ => fail("invalid structural counters: \{structural_line}")
+  }
+  let (structural_ok, structural_comparable) = parse_ratio(
+    st_tokens[1],
+    "structural_ok=",
+  )
+
+  let rank_line = match
+    find_line_with_prefix(lines, "avg_major_rank_exact_match_rate=") {
+    Some(l) => l
+    None => fail("missing major rank summary line")
+  }
+  let rank_tokens = split_ws(rank_line)
+  if rank_tokens.length() != 3 ||
+    !rank_tokens[2].has_prefix("total_major_rank_composition_mismatches=") {
+    fail("invalid major rank summary line: \{rank_line}")
+  }
+  let comp_str = rank_tokens[2][40:].to_owned()
+  let total_major_rank_composition_mismatches = @string.parse_int(
+    comp_str,
+    radix=10,
+  ) catch {
+    _ => fail("invalid rank composition mismatch count: \{rank_line}")
+  }
+
+  let logical_line = match
+    find_line_with_prefix(lines, "avg_logical_crossing_multiplier=") {
+    Some(l) => l
+    None => fail("missing avg_logical_crossing_multiplier line")
+  }
+  let avg_logical_crossing_multiplier = parse_float_line(
+    logical_line, "avg_logical_crossing_multiplier=",
+  )
+
+  let weighted_gap_line = match
+    find_line_with_prefix(lines, "avg_weighted_gap_index=") {
+    Some(l) => l
+    None => fail("missing avg_weighted_gap_index line")
+  }
+  let wg_tokens = split_ws(weighted_gap_line)
+  if wg_tokens.length() != 2 ||
+    !wg_tokens[0].has_prefix("avg_weighted_gap_index=") {
+    fail("invalid avg_weighted_gap_index summary line: \{weighted_gap_line}")
+  }
+  let avg_weighted_gap_index = parse_float_line(
+    wg_tokens[0],
+    "avg_weighted_gap_index=",
+  )
+
+  {
+    avg_weighted_gap_index,
+    avg_logical_crossing_multiplier,
+    total_major_rank_composition_mismatches,
+    structural_ok,
+    fixtures: if fixtures == structural_comparable {
+      fixtures
+    } else {
+      structural_comparable
+    },
+  }
+}
+
+///|
+async fn discover_stress_fixtures() -> Array[String] {
+  let entries = @fs.readdir("fixtures", sort=true)
+  let out : Array[String] = []
+  for name in entries {
+    if name.has_prefix("layout_stress_") && name.has_suffix(".mmd") {
+      out.push("fixtures/\{name}")
+    }
+  }
+  out
+}
+
+///|
+fn crossing_args(
+  fixtures : Array[String],
+  trial_count : Int32,
+  sweep_pass_count : Int32,
+  sweep_kernel : String,
+  trial_policy : String,
+  local_refinement_profile : String,
+) -> Array[String] {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_crossing_phase_trace.ts",
+  ]
+  for f in fixtures {
+    args.push(f)
+  }
+  args.push("--trial-count")
+  args.push(trial_count.to_string())
+  args.push("--sweep-pass-count")
+  args.push(sweep_pass_count.to_string())
+  if sweep_kernel != "default" {
+    args.push("--sweep-kernel")
+    args.push(sweep_kernel)
+  }
+  if trial_policy != "default" {
+    args.push("--trial-continuation-policy")
+    args.push(trial_policy)
+  }
+  if local_refinement_profile != "default" {
+    args.push("--local-refinement-profile")
+    args.push(local_refinement_profile)
+  }
+  args
+}
+
+///|
+fn end_to_end_args(
+  trial_count : Int32,
+  sweep_pass_count : Int32,
+  sweep_kernel : String,
+  trial_policy : String,
+  local_refinement_profile : String,
+) -> Array[String] {
+  let args : Array[String] = [
+    "run",
+    "scripts/compare_layout_stress.ts",
+    "--local-layout-engine",
+    "elk",
+    "--official-flowchart-renderer",
+    "elk",
+    "--include-rank-layers",
+    "--elk-trial-count",
+    trial_count.to_string(),
+    "--elk-sweep-pass-count",
+    sweep_pass_count.to_string(),
+  ]
+  if sweep_kernel != "default" {
+    args.push("--elk-sweep-kernel")
+    args.push(sweep_kernel)
+  }
+  if trial_policy != "default" {
+    args.push("--elk-trial-continuation-policy")
+    args.push(trial_policy)
+  }
+  if local_refinement_profile != "default" {
+    args.push("--elk-local-refinement-profile")
+    args.push(local_refinement_profile)
+  }
+  args
+}
+
+///|
+async fn run_candidate(
+  fixtures : Array[String],
+  trial_count : Int32,
+  sweep_pass_count : Int32,
+  sweep_kernel : String,
+  trial_policy : String,
+  local_refinement_profile : String,
+  skip_end_to_end : Bool,
+) -> CandidateResult {
+  let crossing_stdout = run_or_throw(
+    "bun",
+    crossing_args(
+      fixtures, trial_count, sweep_pass_count, sweep_kernel, trial_policy, local_refinement_profile,
+    ),
+  )
+  let crossing = parse_crossing_summary(crossing_stdout)
+  if skip_end_to_end {
+    return {
+      trial_count,
+      sweep_pass_count,
+      sweep_kernel,
+      trial_policy,
+      local_refinement_profile,
+      crossing,
+      end_to_end: None,
+    }
+  }
+  let e2e_stdout = run_or_throw(
+    "bun",
+    end_to_end_args(
+      trial_count, sweep_pass_count, sweep_kernel, trial_policy, local_refinement_profile,
+    ),
+  )
+  let end_to_end = parse_end_to_end_summary(e2e_stdout)
+  {
+    trial_count,
+    sweep_pass_count,
+    sweep_kernel,
+    trial_policy,
+    local_refinement_profile,
+    crossing,
+    end_to_end: Some(end_to_end),
+  }
+}
+
+///|
+fn format_fixed4(value : Double) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * 10000.0).to_int64()
+  let whole = scaled / 10000L
+  let frac = (scaled % 10000L).to_string()
+  let pad = 4 - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+fn candidate_tag(result : CandidateResult) -> String {
+  "trial=\{result.trial_count} pass=\{result.sweep_pass_count} kernel=\{result.sweep_kernel} policy=\{result.trial_policy} profile=\{result.local_refinement_profile}"
+}
+
+///|
+fn print_row(result : CandidateResult) -> Unit {
+  let c = result.crossing
+  let parts : Array[String] = [
+    candidate_tag(result),
+    "final_order=\{c.final_order_mismatch}/\{c.final_order_comparable}",
+    "final_comp=\{c.final_composition_mismatch}/\{c.final_composition_comparable}",
+    "exact=\{format_fixed4(c.final_avg_exact_order_match_rate)}",
+    "disp=\{format_fixed4(c.final_avg_order_displacement)}",
+  ]
+  if result.end_to_end is Some(e2e) {
+    parts.push("wgap=\{format_fixed4(e2e.avg_weighted_gap_index)}")
+    parts.push("logical=\{format_fixed4(e2e.avg_logical_crossing_multiplier)}")
+    parts.push("major_comp=\{e2e.total_major_rank_composition_mismatches}")
+    parts.push("struct=\{e2e.structural_ok}/\{e2e.fixtures}")
+  }
+  println(parts.join("  "))
+}
+
+///|
+fn compare_result(a : CandidateResult, b : CandidateResult) -> Int32 {
+  if a.crossing.final_order_mismatch != b.crossing.final_order_mismatch {
+    return a.crossing.final_order_mismatch - b.crossing.final_order_mismatch
+  }
+  if a.crossing.final_composition_mismatch !=
+    b.crossing.final_composition_mismatch {
+    return a.crossing.final_composition_mismatch -
+      b.crossing.final_composition_mismatch
+  }
+  match (a.end_to_end, b.end_to_end) {
+    (Some(ae), Some(be)) => {
+      if ae.avg_weighted_gap_index != be.avg_weighted_gap_index {
+        return if ae.avg_weighted_gap_index < be.avg_weighted_gap_index {
+          -1
+        } else {
+          1
+        }
+      }
+      if ae.avg_logical_crossing_multiplier !=
+        be.avg_logical_crossing_multiplier {
+        return if ae.avg_logical_crossing_multiplier <
+          be.avg_logical_crossing_multiplier {
+          -1
+        } else {
+          1
+        }
+      }
+    }
+    _ => ()
+  }
+  if b.crossing.final_avg_exact_order_match_rate >
+    a.crossing.final_avg_exact_order_match_rate {
+    1
+  } else if b.crossing.final_avg_exact_order_match_rate <
+    a.crossing.final_avg_exact_order_match_rate {
+    -1
+  } else {
+    0
+  }
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let cli_args : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  let options = parse_cli_options(cli_args)
+  let fixtures = discover_stress_fixtures()
+  if fixtures.is_empty() {
+    fail("no layout_stress fixtures discovered")
+  }
+
+  let results : Array[CandidateResult] = []
+  for trial_count in options.trials {
+    for sweep_pass_count in options.passes {
+      for sweep_kernel in options.kernels {
+        for trial_policy in options.policies {
+          for local_refinement_profile in options.profiles {
+            if trial_policy == "pass-changes" {
+              continue
+            }
+            let result = run_candidate(
+              fixtures,
+              trial_count,
+              sweep_pass_count,
+              sweep_kernel,
+              trial_policy,
+              local_refinement_profile,
+              options.skip_end_to_end,
+            )
+            results.push(result)
+          }
+        }
+      }
+    }
+  }
+
+  results.sort_by(compare_result)
+  println("=== elk crossing strategy grid ===")
+  println("fixtures=\{fixtures.length()}")
+  println("candidates=\{results.length()}")
+  if options.skip_end_to_end {
+    println("mode=crossing-only")
+  } else {
+    println("mode=crossing+end-to-end")
+  }
+  for result in results {
+    print_row(result)
+  }
+}

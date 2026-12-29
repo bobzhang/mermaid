@@ -30,7 +30,7 @@ This compiles the project for JS and warms the build cache used by playground re
 From module root (`../playground.mermaid`):
 
 ```bash
-node playground/server.mjs
+moon run playground/server.mbtx
 ```
 
 Then open `http://127.0.0.1:4173`.
@@ -39,10 +39,9 @@ Then open `http://127.0.0.1:4173`.
 
 ```bash
 moon build --target js
-node playground/server.mjs
+moon run playground/server.mbtx
 ```
 
 ## Requirements
 
-- Node.js 18+
 - `moon` available on your `PATH`

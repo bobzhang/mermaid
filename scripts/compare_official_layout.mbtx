@@ -1,0 +1,493 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/double",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Compare layout geometry between local MoonBit renderer and official Mermaid CLI.
+///
+/// Usage:
+///   moon run scripts/compare_official_layout.mbtx -- fixtures/nfa_001.mmd
+///   moon run scripts/compare_official_layout.mbtx -- fixtures/nfa_001.mmd fixtures/nfa_003.mmd
+
+///|
+struct Point {
+  x : Double
+  y : Double
+}
+
+///|
+struct Bounds {
+  min_x : Double
+  max_x : Double
+  min_y : Double
+  max_y : Double
+}
+
+///|
+struct NodeDiff {
+  label : String
+  dx : Double
+  dy : Double
+  dist : Double
+}
+
+///|
+async fn run_or_throw(
+  cmd : String,
+  args : Array[String],
+  extra_env? : Map[String, String],
+) -> String {
+  let result = match extra_env {
+    Some(env_map) =>
+      @process.run(cmd, args, extra_env=env_map, stdout=Collect, stderr=Collect)
+    None => @process.run(cmd, args, stdout=Collect, stderr=Collect)
+  }
+  if result.exit_code != 0 {
+    let stderr = result.stderr_text().trim().to_owned()
+    let stdout = result.stdout_text().trim().to_owned()
+    let joined = args.join(" ")
+    let parts : Array[String] = ["command failed: \{cmd} \{joined}"]
+    if stderr != "" {
+      parts.push("stderr: \{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout: \{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  result.stdout_text()
+}
+
+///|
+fn find_matching_g_end(svg : String, g_start_index : Int32) -> Int32 {
+  let mut depth = 0
+  let mut i = g_start_index
+  let len = svg.length()
+  while i < len {
+    let view = svg[i:]
+    let open = match view.find("<g") {
+      Some(rel) => i + rel
+      None => -1
+    }
+    let close = match view.find("</g>") {
+      Some(rel) => i + rel
+      None => -1
+    }
+    if open == -1 && close == -1 {
+      return -1
+    }
+    if open != -1 && (open < close || close == -1) {
+      depth += 1
+      i = open + 2
+      continue
+    }
+    if close != -1 {
+      depth -= 1
+      i = close + 4
+      if depth == 0 {
+        return i
+      }
+    }
+  }
+  -1
+}
+
+///|
+fn decode_html(text : String) -> String {
+  text
+  .replace_all(old="&lt;", new="<")
+  .replace_all(old="&gt;", new=">")
+  .replace_all(old="&amp;", new="&")
+  .replace_all(old="&quot;", new="\"")
+  .replace_all(old="&#39;", new="'")
+}
+
+///|
+fn extract_between(
+  haystack : String,
+  start_marker : String,
+  end_marker : String,
+) -> String? {
+  match haystack.find(start_marker) {
+    None => None
+    Some(start_idx) => {
+      let body_start = start_idx + start_marker.length()
+      match haystack[body_start:].find(end_marker) {
+        None => None
+        Some(end_rel) =>
+          Some(haystack[body_start:body_start + end_rel].to_owned())
+      }
+    }
+  }
+}
+
+///|
+fn parse_official_node_positions(svg : String) -> Map[String, Point] {
+  let nodes : Map[String, Point] = Map([])
+  let mut search_index = 0
+  while search_index < svg.length() {
+    let g_index = match svg[search_index:].find("<g class=\"node ") {
+      Some(rel) => search_index + rel
+      None => break
+    }
+    let g_end = find_matching_g_end(svg, g_index)
+    if g_end == -1 {
+      break
+    }
+    let chunk = svg[g_index:g_end].to_owned()
+    let transform_opt = extract_between(chunk, "transform=\"translate(", ")\"")
+    let label_opt = extract_between(chunk, "class=\"nodeLabel\"><p>", "</p>")
+    match (transform_opt, label_opt) {
+      (Some(coords), Some(raw_label)) =>
+        match coords.find(",") {
+          Some(comma_idx) => {
+            let x_str = coords[:comma_idx].trim().to_owned()
+            let y_str = coords[comma_idx + 1:].trim().to_owned()
+            let x_res : Double? = Some(@string.parse_double(x_str)) catch {
+              _ => None
+            }
+            let y_res : Double? = Some(@string.parse_double(y_str)) catch {
+              _ => None
+            }
+            let label = decode_html(raw_label.trim().to_owned())
+            match (x_res, y_res) {
+              (Some(x), Some(y)) =>
+                if !x.is_nan() && !y.is_nan() && label != "" {
+                  nodes[label] = { x, y, }
+                }
+              _ => ()
+            }
+          }
+          None => ()
+        }
+      _ => ()
+    }
+    search_index = g_end
+  }
+  nodes
+}
+
+///|
+fn parse_local_node_positions(svg : String) -> Map[String, Point] {
+  let nodes : Map[String, Point] = Map([])
+  let prefix = "<text class=\"label\" x=\""
+  let mut pos = 0
+  while pos < svg.length() {
+    let start = match svg[pos:].find(prefix) {
+      Some(rel) => pos + rel
+      None => break
+    }
+    let x_start = start + prefix.length()
+    let x_end = match svg[x_start:].find("\" y=\"") {
+      Some(rel) => x_start + rel
+      None => break
+    }
+    let y_start = x_end + 5
+    let y_end = match svg[y_start:].find("\"") {
+      Some(rel) => y_start + rel
+      None => break
+    }
+    let gt = match svg[y_end:].find(">") {
+      Some(rel) => y_end + rel
+      None => break
+    }
+    let text_start = gt + 1
+    let text_end = match svg[text_start:].find("</text>") {
+      Some(rel) => text_start + rel
+      None => break
+    }
+    let x_str = svg[x_start:x_end].trim().to_owned()
+    let y_str = svg[y_start:y_end].trim().to_owned()
+    let label = decode_html(svg[text_start:text_end].trim().to_owned())
+    let x_res : Double? = Some(@string.parse_double(x_str)) catch { _ => None }
+    let y_res : Double? = Some(@string.parse_double(y_str)) catch { _ => None }
+    match (x_res, y_res) {
+      (Some(x), Some(y)) =>
+        if !x.is_nan() && !y.is_nan() && label != "" {
+          nodes[label] = { x, y, }
+        }
+      _ => ()
+    }
+    pos = text_end + 7
+  }
+  nodes
+}
+
+///|
+fn bounds_of(points : Array[Point]) -> Bounds {
+  if points.is_empty() {
+    return { min_x: 0.0, max_x: 0.0, min_y: 0.0, max_y: 0.0, }
+  }
+  let mut min_x = points[0].x
+  let mut max_x = points[0].x
+  let mut min_y = points[0].y
+  let mut max_y = points[0].y
+  for point in points {
+    if point.x < min_x {
+      min_x = point.x
+    }
+    if point.x > max_x {
+      max_x = point.x
+    }
+    if point.y < min_y {
+      min_y = point.y
+    }
+    if point.y > max_y {
+      max_y = point.y
+    }
+  }
+  { min_x, max_x, min_y, max_y, }
+}
+
+///|
+fn normalize_point(point : Point, bounds : Bounds) -> Point {
+  let raw_w = bounds.max_x - bounds.min_x
+  let raw_h = bounds.max_y - bounds.min_y
+  let width = if raw_w > 1.0e-9 { raw_w } else { 1.0e-9 }
+  let height = if raw_h > 1.0e-9 { raw_h } else { 1.0e-9 }
+  { x: (point.x - bounds.min_x) / width, y: (point.y - bounds.min_y) / height, }
+}
+
+///|
+fn pair_order_by_x(
+  labels : Array[String],
+  positions : Map[String, Point],
+) -> Array[String] {
+  let out = labels.copy()
+  out.sort_by(fn(a, b) {
+    let pa = positions[a]
+    let pb = positions[b]
+    if pa.x != pb.x {
+      if pa.x < pb.x {
+        -1
+      } else {
+        1
+      }
+    } else if pa.y < pb.y {
+      -1
+    } else if pa.y > pb.y {
+      1
+    } else {
+      0
+    }
+  })
+  out
+}
+
+///|
+fn count_pair_inversions(
+  reference : Array[String],
+  actual : Array[String],
+) -> Int32 {
+  let index : Map[String, Int32] = Map([])
+  for i, label in actual {
+    index[label] = i
+  }
+  let mut inversions = 0
+  for i in 0..<reference.length() {
+    for j in (i + 1)..<reference.length() {
+      let left = reference[i]
+      let right = reference[j]
+      if index[left] > index[right] {
+        inversions += 1
+      }
+    }
+  }
+  inversions
+}
+
+///|
+fn sanitize_basename(name : String) -> String {
+  let buf = StringBuilder()
+  for ch in name {
+    let ok = (ch >= 'A' && ch <= 'Z') ||
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '.' ||
+      ch == '_' ||
+      ch == '-'
+    if ok {
+      buf.write_char(ch)
+    } else {
+      buf.write_char('_')
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn format_fixed(value : Double, digits : Int32) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let mut scale_i = 1L
+  for _ in 0..<digits {
+    scale_i *= 10L
+  }
+  let scale_d = scale_i.to_double()
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * scale_d).to_int64()
+  let whole = scaled / scale_i
+  let frac = (scaled % scale_i).to_string()
+  let pad = digits - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+async fn render_official(input_path : String, out_path : String) -> Unit {
+  let extra_env : Map[String, String] = Map([
+    ("npm_config_cache", "/tmp/npm-cache"),
+  ])
+  run_or_throw(
+    "npx",
+    [
+      "-y", "@mermaid-js/mermaid-cli", "-i", input_path, "-o", out_path, "-b", "transparent",
+    ],
+    extra_env~,
+  )
+  |> ignore
+}
+
+///|
+async fn render_local(input_path : String, out_path : String) -> Unit {
+  let source = @fs.read_text(input_path)
+  let svg = run_or_throw("moon", [
+    "run", "cmd/main", "--target", "native", "--", source,
+  ])
+  @fs.write_text(out_path, svg, create_mode=CreateOrTruncate)
+}
+
+///|
+async fn compare_one(input_path : String) -> Unit {
+  let temp_root = @fs.tmpdir(prefix="mermaid-layout-compare-")
+  let base = sanitize_basename(@path.Path(input_path).basename().to_owned())
+  let official_path = "\{temp_root}/\{base}.official.svg"
+  let local_path = "\{temp_root}/\{base}.local.svg"
+
+  render_official(input_path, official_path)
+  render_local(input_path, local_path)
+
+  let official_svg = @fs.read_text(official_path)
+  let local_svg = @fs.read_text(local_path)
+  let official = parse_official_node_positions(official_svg)
+  let local_pos = parse_local_node_positions(local_svg)
+
+  let shared_labels : Array[String] = []
+  for label, _ in official {
+    if local_pos.contains(label) {
+      shared_labels.push(label)
+    }
+  }
+  shared_labels.sort()
+  if shared_labels.length() < 2 {
+    fail(
+      "not enough shared labeled nodes for \{input_path} (shared=\{shared_labels.length()})",
+    )
+  }
+
+  let official_shared_points = shared_labels.map(fn(label) { official[label] })
+  let local_shared_points = shared_labels.map(fn(label) { local_pos[label] })
+  let official_bounds = bounds_of(official_shared_points)
+  let local_bounds = bounds_of(local_shared_points)
+
+  let mut sum_sq = 0.0
+  let mut max_dist = 0.0
+  let node_diffs : Array[NodeDiff] = []
+  for label in shared_labels {
+    let off = normalize_point(official[label], official_bounds)
+    let loc = normalize_point(local_pos[label], local_bounds)
+    let dx = loc.x - off.x
+    let dy = loc.y - off.y
+    let dist = (dx * dx + dy * dy).sqrt()
+    sum_sq += dist * dist
+    if dist > max_dist {
+      max_dist = dist
+    }
+    node_diffs.push({ label, dx, dy, dist, })
+  }
+  node_diffs.sort_by(fn(a, b) {
+    if b.dist > a.dist {
+      1
+    } else if b.dist < a.dist {
+      -1
+    } else {
+      0
+    }
+  })
+  let rmse = (sum_sq / shared_labels.length().to_double()).sqrt()
+
+  let official_order_x = pair_order_by_x(shared_labels, official)
+  let local_order_x = pair_order_by_x(shared_labels, local_pos)
+  let inversions = count_pair_inversions(official_order_x, local_order_x)
+  let pair_count = shared_labels.length() * (shared_labels.length() - 1) / 2
+  let inversion_rate = if pair_count == 0 {
+    0.0
+  } else {
+    inversions.to_double() / pair_count.to_double()
+  }
+
+  let official_span_x = official_bounds.max_x - official_bounds.min_x
+  let official_span_y = official_bounds.max_y - official_bounds.min_y
+  let local_span_x = local_bounds.max_x - local_bounds.min_x
+  let local_span_y = local_bounds.max_y - local_bounds.min_y
+  let denom_x = if official_span_x > 1.0e-9 { official_span_x } else { 1.0e-9 }
+  let denom_y = if official_span_y > 1.0e-9 { official_span_y } else { 1.0e-9 }
+
+  println("\n=== \{input_path} ===")
+  println("shared labeled nodes: \{shared_labels.length()}")
+  println(
+    "normalized RMSE: \{format_fixed(rmse, 4)} (max \{format_fixed(max_dist, 4)})",
+  )
+  println(
+    "x-order inversion rate: \{format_fixed(inversion_rate, 4)} (\{inversions}/\{pair_count})",
+  )
+  println(
+    "span ratio (local/official): x=\{format_fixed(local_span_x / denom_x, 3)}, y=\{format_fixed(local_span_y / denom_y, 3)}",
+  )
+  println("top drift nodes (normalized):")
+  let top_n = if node_diffs.length() < 6 { node_diffs.length() } else { 6 }
+  for i in 0..<top_n {
+    let row = node_diffs[i]
+    println(
+      "  \{row.label}: dist=\{format_fixed(row.dist, 4)} dx=\{format_fixed(row.dx, 4)} dy=\{format_fixed(row.dy, 4)}",
+    )
+  }
+  println("official SVG: \{official_path}")
+  println("local SVG:    \{local_path}")
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let paths : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  if paths.is_empty() {
+    fail(
+      "usage: moon run scripts/compare_official_layout.mbtx -- <fixture.mmd> [more.mmd...]",
+    )
+  }
+  for path in paths {
+    compare_one(path)
+  }
+}

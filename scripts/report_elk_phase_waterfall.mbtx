@@ -1,0 +1,956 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/double",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Report ELK parity phase waterfall on stress fixtures.
+///
+/// Usage:
+///   moon run scripts/report_elk_phase_waterfall.mbtx
+///   moon run scripts/report_elk_phase_waterfall.mbtx -- --json /tmp/elk_phase_waterfall.json
+///   moon run scripts/report_elk_phase_waterfall.mbtx -- --trial-count 5 --sweep-pass-count 6
+
+///|
+let stress_fixtures : Array[String] = [
+  "fixtures/layout_stress_001_dense_dag.mmd", "fixtures/layout_stress_002_feedback_mesh.mmd",
+  "fixtures/layout_stress_003_subgraph_bridges.mmd", "fixtures/layout_stress_004_fanin_fanout.mmd",
+  "fixtures/layout_stress_005_long_span_backjumps.mmd", "fixtures/layout_stress_006_nested_bridge_loops.mmd",
+  "fixtures/layout_stress_007_dependency_weave.mmd", "fixtures/layout_stress_008_hyper_weave_pipeline.mmd",
+  "fixtures/layout_stress_009_nested_ring_bridges.mmd", "fixtures/layout_stress_010_bipartite_crossfire.mmd",
+  "fixtures/layout_stress_011_feedback_lattice.mmd", "fixtures/layout_stress_012_interleaved_subgraph_feedback.mmd",
+  "fixtures/layout_stress_013_rl_dual_scc_weave.mmd",
+]
+
+///|
+struct CliOptions {
+  json_path : String?
+  trial_count : Int32?
+  sweep_pass_count : Int32?
+  sweep_kernel : String?
+  trial_continuation_policy : String?
+  local_refinement_profile : String?
+  model_order_inversion_influence : Double?
+  upstream_layer_source : String?
+}
+
+///|
+struct CycleOrientation {
+  mismatched : Int32
+  comparable : Int32
+}
+
+///|
+struct SortByInputModel {
+  order_mismatched : Int32
+  order_comparable : Int32
+  composition_mismatched : Int32
+  composition_comparable : Int32
+}
+
+///|
+struct SortByInputPorts {
+  mismatched_slots : Int32
+  comparable_slots : Int32
+}
+
+///|
+struct CrossingRankOrder {
+  order_mismatched : Int32
+  order_comparable : Int32
+  composition_mismatched : Int32
+  composition_comparable : Int32
+  avg_displacement : Double
+  avg_exact_order_match_rate : Double
+  avg_order_displacement : Double
+}
+
+///|
+struct CrossingPhaseTrace {
+  post_sweep_order_mismatched : Int32
+  post_sweep_order_comparable : Int32
+  final_order_mismatched : Int32
+  final_order_comparable : Int32
+  post_sweep_composition_mismatched : Int32
+  post_sweep_composition_comparable : Int32
+  final_composition_mismatched : Int32
+  final_composition_comparable : Int32
+  post_sweep_avg_exact_order_match_rate : Double
+  final_avg_exact_order_match_rate : Double
+  post_sweep_avg_order_displacement : Double
+  final_avg_order_displacement : Double
+}
+
+///|
+struct PlacementMajor {
+  total_layer_mismatch : Int32
+  avg_inversion_rate : Double
+}
+
+///|
+struct EndToEnd {
+  avg_weighted_gap_index : Double
+  total_major_rank_composition_mismatches : Int32
+  avg_logical_crossing_multiplier : Double
+  structural_ok : Int32
+  fixtures : Int32
+}
+
+///|
+async fn run_or_throw(cmd : String, args : Array[String]) -> String {
+  let result = @process.run(cmd, args, stdout=Collect, stderr=Collect)
+  if result.exit_code != 0 {
+    let stderr = result.stderr_text().trim().to_owned()
+    let stdout = result.stdout_text().trim().to_owned()
+    let joined = args.join(" ")
+    let parts : Array[String] = ["command failed: \{cmd} \{joined}"]
+    if stderr != "" {
+      parts.push("stderr:\n\{stderr}")
+    }
+    if stdout != "" {
+      parts.push("stdout:\n\{stdout}")
+    }
+    fail(parts.join("\n"))
+  }
+  result.stdout_text()
+}
+
+///|
+fn parse_positive_int(raw : String, flag : String) -> Int32 raise {
+  let parsed = @string.parse_int(raw, radix=10) catch {
+    _ => fail("invalid \{flag} value: \{raw}")
+  }
+  if parsed <= 0 {
+    fail("invalid \{flag} value: \{raw}")
+  }
+  parsed
+}
+
+///|
+fn parse_sweep_kernel(raw : String) -> String raise {
+  let normalized = raw.trim().to_owned().to_lower()
+  if normalized != "default" &&
+    normalized != "neighbor-mean" &&
+    normalized != "neighbor-median" &&
+    normalized != "edge-slot" &&
+    normalized != "port-rank" {
+    fail(
+      "invalid --sweep-kernel value, expected 'default', 'neighbor-mean', 'neighbor-median', 'edge-slot', or 'port-rank'",
+    )
+  }
+  normalized
+}
+
+///|
+fn parse_trial_policy(raw : String) -> String raise {
+  let normalized = raw.trim().to_owned().to_lower()
+  if normalized != "default" &&
+    normalized != "pass-changes" &&
+    normalized != "objective-improves" {
+    fail(
+      "invalid --trial-continuation-policy value, expected 'default', 'pass-changes', or 'objective-improves'",
+    )
+  }
+  normalized
+}
+
+///|
+fn parse_refinement_profile(raw : String) -> String raise {
+  let normalized = raw.trim().to_owned().to_lower()
+  if normalized != "default" &&
+    normalized != "none" &&
+    normalized != "adjacent-swap" &&
+    normalized != "rank-permutation" &&
+    normalized != "adjacent-swap-then-rank-permutation" {
+    fail(
+      "invalid --local-refinement-profile value, expected 'default', 'none', 'adjacent-swap', 'rank-permutation', or 'adjacent-swap-then-rank-permutation'",
+    )
+  }
+  normalized
+}
+
+///|
+fn parse_non_negative_double(raw : String) -> Double raise {
+  let parsed = @string.parse_double(raw) catch {
+    _ =>
+      fail(
+        "invalid --model-order-inversion-influence value: \{raw}, expected non-negative number",
+      )
+  }
+  if parsed.is_nan() || parsed.is_inf() || parsed < 0.0 {
+    fail(
+      "invalid --model-order-inversion-influence value: \{raw}, expected non-negative number",
+    )
+  }
+  parsed
+}
+
+///|
+fn parse_upstream_layer_source(raw : String) -> String raise {
+  let normalized = raw.trim().to_owned().to_lower()
+  if normalized != "final-coordinates" && normalized != "layer-logs" {
+    fail(
+      "invalid --upstream-layer-source value, expected 'final-coordinates' or 'layer-logs'",
+    )
+  }
+  normalized
+}
+
+///|
+fn parse_cli_options(args : Array[String]) -> CliOptions raise {
+  let mut json_path : String? = None
+  let mut trial_count : Int32? = None
+  let mut sweep_pass_count : Int32? = None
+  let mut sweep_kernel : String? = None
+  let mut trial_continuation_policy : String? = None
+  let mut local_refinement_profile : String? = None
+  let mut model_order_inversion_influence : Double? = None
+  let mut upstream_layer_source : String? = None
+
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--json" {
+      if i + 1 >= args.length() {
+        fail("missing path after --json")
+      }
+      json_path = Some(args[i + 1])
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--json=") is Some(rest) {
+      let value = rest.to_owned()
+      if value == "" {
+        fail("missing path after --json=")
+      }
+      json_path = Some(value)
+      i += 1
+      continue
+    }
+    if arg == "--trial-count" {
+      if i + 1 >= args.length() {
+        fail("missing value after --trial-count")
+      }
+      trial_count = Some(parse_positive_int(args[i + 1], "--trial-count"))
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--trial-count=") is Some(rest) {
+      trial_count = Some(parse_positive_int(rest.to_owned(), "--trial-count"))
+      i += 1
+      continue
+    }
+    if arg == "--sweep-pass-count" {
+      if i + 1 >= args.length() {
+        fail("missing value after --sweep-pass-count")
+      }
+      sweep_pass_count = Some(
+        parse_positive_int(args[i + 1], "--sweep-pass-count"),
+      )
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--sweep-pass-count=") is Some(rest) {
+      sweep_pass_count = Some(
+        parse_positive_int(rest.to_owned(), "--sweep-pass-count"),
+      )
+      i += 1
+      continue
+    }
+    if arg == "--sweep-kernel" {
+      if i + 1 >= args.length() {
+        fail("missing value after --sweep-kernel")
+      }
+      sweep_kernel = Some(parse_sweep_kernel(args[i + 1]))
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--sweep-kernel=") is Some(rest) {
+      sweep_kernel = Some(parse_sweep_kernel(rest.to_owned()))
+      i += 1
+      continue
+    }
+    if arg == "--trial-continuation-policy" {
+      if i + 1 >= args.length() {
+        fail("missing value after --trial-continuation-policy")
+      }
+      trial_continuation_policy = Some(parse_trial_policy(args[i + 1]))
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--trial-continuation-policy=") is Some(rest) {
+      trial_continuation_policy = Some(parse_trial_policy(rest.to_owned()))
+      i += 1
+      continue
+    }
+    if arg == "--local-refinement-profile" {
+      if i + 1 >= args.length() {
+        fail("missing value after --local-refinement-profile")
+      }
+      local_refinement_profile = Some(parse_refinement_profile(args[i + 1]))
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--local-refinement-profile=") is Some(rest) {
+      local_refinement_profile = Some(parse_refinement_profile(rest.to_owned()))
+      i += 1
+      continue
+    }
+    if arg == "--model-order-inversion-influence" {
+      if i + 1 >= args.length() {
+        fail("missing value after --model-order-inversion-influence")
+      }
+      model_order_inversion_influence = Some(
+        parse_non_negative_double(args[i + 1]),
+      )
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--model-order-inversion-influence=") is Some(rest) {
+      model_order_inversion_influence = Some(
+        parse_non_negative_double(rest.to_owned()),
+      )
+      i += 1
+      continue
+    }
+    if arg == "--upstream-layer-source" {
+      if i + 1 >= args.length() {
+        fail("missing value after --upstream-layer-source")
+      }
+      upstream_layer_source = Some(parse_upstream_layer_source(args[i + 1]))
+      i += 2
+      continue
+    }
+    if arg.strip_prefix("--upstream-layer-source=") is Some(rest) {
+      upstream_layer_source = Some(parse_upstream_layer_source(rest.to_owned()))
+      i += 1
+      continue
+    }
+    fail("unknown argument: \{arg}")
+  }
+
+  {
+    json_path,
+    trial_count,
+    sweep_pass_count,
+    sweep_kernel,
+    trial_continuation_policy,
+    local_refinement_profile,
+    model_order_inversion_influence,
+    upstream_layer_source,
+  }
+}
+
+///|
+fn split_lines(stdout : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw in stdout.split("\n") {
+    let trimmed = raw.trim().to_owned()
+    if trimmed != "" {
+      out.push(trimmed)
+    }
+  }
+  out
+}
+
+///|
+fn require_line(
+  lines : Array[String],
+  prefix : String,
+  missing_msg : String,
+) -> String raise {
+  for line in lines {
+    if line.has_prefix(prefix) {
+      return line
+    }
+  }
+  fail(missing_msg)
+}
+
+///|
+fn parse_counter(
+  line : String,
+  prefix : String,
+  label : String,
+) -> (Int32, Int32) raise {
+  guard line.strip_prefix(prefix) is Some(rest) else {
+    fail("invalid \{label} summary line: \{line}")
+  }
+  let raw = rest.to_owned()
+  match raw.find("/") {
+    None => fail("invalid \{label} summary line: \{line}")
+    Some(idx) => {
+      let left = @string.parse_int(raw[:idx].to_owned(), radix=10) catch {
+        _ => fail("invalid \{label} counters: \{line}")
+      }
+      let right = @string.parse_int(raw[idx + 1:].to_owned(), radix=10) catch {
+        _ => fail("invalid \{label} counters: \{line}")
+      }
+      (left, right)
+    }
+  }
+}
+
+///|
+fn parse_int_prefixed(
+  line : String,
+  prefix : String,
+  label : String,
+) -> Int32 raise {
+  guard line.strip_prefix(prefix) is Some(rest) else {
+    fail("invalid \{label} summary: \{line}")
+  }
+  @string.parse_int(rest.to_owned(), radix=10) catch {
+    _ => fail("invalid \{label} counter: \{line}")
+  }
+}
+
+///|
+fn parse_double_prefixed(
+  line : String,
+  prefix : String,
+  label : String,
+) -> Double raise {
+  guard line.strip_prefix(prefix) is Some(rest) else {
+    fail("invalid \{label} summary: \{line}")
+  }
+  let v = @string.parse_double(rest.to_owned()) catch {
+    _ => fail("invalid \{label} value: \{line}")
+  }
+  if v.is_nan() || v.is_inf() {
+    fail("invalid \{label} value: \{line}")
+  }
+  v
+}
+
+///|
+async fn parse_cycle_orientation() -> CycleOrientation {
+  let args : Array[String] = ["run", "scripts/compare_elk_cycle_orientation.ts"]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let summary_line = require_line(
+    lines, "total_mismatch=", "missing cycle-orientation summary line",
+  )
+  let (mismatched, comparable) = parse_counter(
+    summary_line, "total_mismatch=", "cycle-orientation",
+  )
+  { mismatched, comparable, }
+}
+
+///|
+async fn parse_sort_by_input_model() -> SortByInputModel {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_sort_by_input_model.ts",
+  ]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let order_line = require_line(
+    lines, "total_order_mismatch=", "missing sort-by-input-model order summary line",
+  )
+  let (order_mismatched, order_comparable) = parse_counter(
+    order_line, "total_order_mismatch=", "sort-by-input-model order",
+  )
+  let comp_line = require_line(
+    lines, "total_composition_mismatch=", "missing sort-by-input-model composition summary line",
+  )
+  let (composition_mismatched, composition_comparable) = parse_counter(
+    comp_line, "total_composition_mismatch=", "sort-by-input-model composition",
+  )
+  {
+    order_mismatched,
+    order_comparable,
+    composition_mismatched,
+    composition_comparable,
+  }
+}
+
+///|
+async fn parse_sort_by_input_ports() -> SortByInputPorts {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_sort_by_input_ports.ts",
+  ]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let summary_line = require_line(
+    lines, "total_port_order_mismatch_slots=", "missing sort-by-input-ports summary line",
+  )
+  let (mismatched_slots, comparable_slots) = parse_counter(
+    summary_line, "total_port_order_mismatch_slots=", "sort-by-input-ports",
+  )
+  { mismatched_slots, comparable_slots, }
+}
+
+///|
+fn append_crossing_flags(
+  args : Array[String],
+  options : CliOptions,
+  include_upstream_source : Bool,
+) -> Unit {
+  if options.trial_count is Some(v) {
+    args.push("--trial-count")
+    args.push(v.to_string())
+  }
+  if options.sweep_pass_count is Some(v) {
+    args.push("--sweep-pass-count")
+    args.push(v.to_string())
+  }
+  if options.sweep_kernel is Some(v) {
+    args.push("--sweep-kernel")
+    args.push(v)
+  }
+  if options.trial_continuation_policy is Some(v) {
+    args.push("--trial-continuation-policy")
+    args.push(v)
+  }
+  if options.local_refinement_profile is Some(v) {
+    args.push("--local-refinement-profile")
+    args.push(v)
+  }
+  if options.model_order_inversion_influence is Some(v) {
+    args.push("--model-order-inversion-influence")
+    args.push(v.to_string())
+  }
+  if include_upstream_source && options.upstream_layer_source is Some(v) {
+    args.push("--upstream-layer-source")
+    args.push(v)
+  }
+}
+
+///|
+async fn parse_crossing_rank_order(options : CliOptions) -> CrossingRankOrder {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_crossing_rank_order.ts",
+  ]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  append_crossing_flags(args, options, true)
+  let lines = split_lines(run_or_throw("bun", args))
+  let (order_mismatched, order_comparable) = parse_counter(
+    require_line(
+      lines, "total_order_mismatch=", "missing crossing-rank order summary line",
+    ),
+    "total_order_mismatch=",
+    "crossing-rank order",
+  )
+  let (composition_mismatched, composition_comparable) = parse_counter(
+    require_line(
+      lines, "total_composition_mismatch=", "missing crossing-rank composition summary line",
+    ),
+    "total_composition_mismatch=",
+    "crossing-rank composition",
+  )
+  let avg_displacement = parse_double_prefixed(
+    require_line(
+      lines, "avg_displacement=", "missing crossing-rank avg displacement summary line",
+    ),
+    "avg_displacement=",
+    "crossing-rank avg displacement",
+  )
+  let avg_exact_order_match_rate = parse_double_prefixed(
+    require_line(
+      lines, "avg_exact_order_match_rate=", "missing crossing-rank avg exact-order-match-rate summary line",
+    ),
+    "avg_exact_order_match_rate=",
+    "crossing-rank avg exact-order-match-rate",
+  )
+  let avg_order_displacement = parse_double_prefixed(
+    require_line(
+      lines, "avg_order_displacement=", "missing crossing-rank avg order displacement summary line",
+    ),
+    "avg_order_displacement=",
+    "crossing-rank avg order displacement",
+  )
+  {
+    order_mismatched,
+    order_comparable,
+    composition_mismatched,
+    composition_comparable,
+    avg_displacement,
+    avg_exact_order_match_rate,
+    avg_order_displacement,
+  }
+}
+
+///|
+async fn parse_crossing_phase_trace(options : CliOptions) -> CrossingPhaseTrace {
+  let args : Array[String] = [
+    "run", "scripts/compare_elk_crossing_phase_trace.ts",
+  ]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  append_crossing_flags(args, options, false)
+  let lines = split_lines(run_or_throw("bun", args))
+  let (post_sweep_order_mismatched, post_sweep_order_comparable) = parse_counter(
+    require_line(
+      lines, "post_sweep_total_order_mismatch=", "missing crossing phase trace post-sweep order summary line",
+    ),
+    "post_sweep_total_order_mismatch=",
+    "crossing phase trace post-sweep order",
+  )
+  let (final_order_mismatched, final_order_comparable) = parse_counter(
+    require_line(
+      lines, "final_total_order_mismatch=", "missing crossing phase trace final order summary line",
+    ),
+    "final_total_order_mismatch=",
+    "crossing phase trace final order",
+  )
+  let (post_sweep_composition_mismatched, post_sweep_composition_comparable) = parse_counter(
+    require_line(
+      lines, "post_sweep_total_composition_mismatch=", "missing crossing phase trace post-sweep composition summary line",
+    ),
+    "post_sweep_total_composition_mismatch=",
+    "crossing phase trace post-sweep composition",
+  )
+  let (final_composition_mismatched, final_composition_comparable) = parse_counter(
+    require_line(
+      lines, "final_total_composition_mismatch=", "missing crossing phase trace final composition summary line",
+    ),
+    "final_total_composition_mismatch=",
+    "crossing phase trace final composition",
+  )
+  let post_sweep_avg_exact_order_match_rate = parse_double_prefixed(
+    require_line(
+      lines, "post_sweep_avg_exact_order_match_rate=", "missing crossing phase trace post-sweep exact-order rate summary line",
+    ),
+    "post_sweep_avg_exact_order_match_rate=",
+    "crossing phase trace post-sweep exact-order rate",
+  )
+  let final_avg_exact_order_match_rate = parse_double_prefixed(
+    require_line(
+      lines, "final_avg_exact_order_match_rate=", "missing crossing phase trace final exact-order rate summary line",
+    ),
+    "final_avg_exact_order_match_rate=",
+    "crossing phase trace final exact-order rate",
+  )
+  let post_sweep_avg_order_displacement = parse_double_prefixed(
+    require_line(
+      lines, "post_sweep_avg_order_displacement=", "missing crossing phase trace post-sweep order displacement summary line",
+    ),
+    "post_sweep_avg_order_displacement=",
+    "crossing phase trace post-sweep order displacement",
+  )
+  let final_avg_order_displacement = parse_double_prefixed(
+    require_line(
+      lines, "final_avg_order_displacement=", "missing crossing phase trace final order displacement summary line",
+    ),
+    "final_avg_order_displacement=",
+    "crossing phase trace final order displacement",
+  )
+  {
+    post_sweep_order_mismatched,
+    post_sweep_order_comparable,
+    final_order_mismatched,
+    final_order_comparable,
+    post_sweep_composition_mismatched,
+    post_sweep_composition_comparable,
+    final_composition_mismatched,
+    final_composition_comparable,
+    post_sweep_avg_exact_order_match_rate,
+    final_avg_exact_order_match_rate,
+    post_sweep_avg_order_displacement,
+    final_avg_order_displacement,
+  }
+}
+
+///|
+async fn parse_placement_major() -> PlacementMajor {
+  let args : Array[String] = ["run", "scripts/compare_elk_placement_major.ts"]
+  for f in stress_fixtures {
+    args.push(f)
+  }
+  let lines = split_lines(run_or_throw("bun", args))
+  let total_layer_mismatch = parse_int_prefixed(
+    require_line(
+      lines, "total_layer_mismatch=", "missing placement-major mismatch summary line",
+    ),
+    "total_layer_mismatch=",
+    "placement-major mismatch",
+  )
+  let avg_inversion_rate = parse_double_prefixed(
+    require_line(
+      lines, "avg_inversion_rate=", "missing placement-major inversion summary line",
+    ),
+    "avg_inversion_rate=",
+    "placement-major inversion",
+  )
+  { total_layer_mismatch, avg_inversion_rate, }
+}
+
+///|
+fn json_number(obj : Map[String, Json], key : String) -> Double raise {
+  match obj.get(key) {
+    Some(Number(n, ..)) => n
+    _ => fail("missing or invalid number field '\{key}'")
+  }
+}
+
+///|
+async fn parse_end_to_end(options : CliOptions) -> EndToEnd {
+  let temp_root = @fs.tmpdir(prefix="elk-phase-waterfall-")
+  let json_path = "\{temp_root}/elk.json"
+  let args : Array[String] = [
+    "run", "scripts/compare_layout_stress.ts", "--local-layout-engine", "elk", "--official-flowchart-renderer",
+    "elk", "--include-rank-layers", "--json", json_path,
+  ]
+  if options.trial_count is Some(v) {
+    args.push("--elk-trial-count")
+    args.push(v.to_string())
+  }
+  if options.sweep_pass_count is Some(v) {
+    args.push("--elk-sweep-pass-count")
+    args.push(v.to_string())
+  }
+  if options.sweep_kernel is Some(v) {
+    args.push("--elk-sweep-kernel")
+    args.push(v)
+  }
+  if options.trial_continuation_policy is Some(v) {
+    args.push("--elk-trial-continuation-policy")
+    args.push(v)
+  }
+  if options.local_refinement_profile is Some(v) {
+    args.push("--elk-local-refinement-profile")
+    args.push(v)
+  }
+  if options.model_order_inversion_influence is Some(v) {
+    args.push("--elk-model-order-inversion-influence")
+    args.push(v.to_string())
+  }
+  run_or_throw("bun", args) |> ignore
+  let parsed = @json.parse(@fs.read_text(json_path))
+  guard parsed is Object(root) && root.get("summary") is Some(Object(summary)) else {
+    fail("missing end-to-end summary")
+  }
+  {
+    avg_weighted_gap_index: json_number(summary, "avgWeightedGapIndex"),
+    total_major_rank_composition_mismatches: json_number(
+      summary, "totalMajorRankCompositionMismatches",
+    ).to_int(),
+    avg_logical_crossing_multiplier: json_number(
+      summary, "avgLogicalCrossingMultiplier",
+    ),
+    structural_ok: json_number(summary, "structuralOk").to_int(),
+    fixtures: json_number(summary, "fixtures").to_int(),
+  }
+}
+
+///|
+fn first_divergent_phase(
+  co : CycleOrientation,
+  sm : SortByInputModel,
+  sp : SortByInputPorts,
+  cro : CrossingRankOrder,
+  pm : PlacementMajor,
+) -> String {
+  if co.mismatched > 0 {
+    return "cycle-orientation"
+  }
+  if sm.order_mismatched > 0 || sm.composition_mismatched > 0 {
+    return "sort-by-input-model"
+  }
+  if sp.mismatched_slots > 0 {
+    return "sort-by-input-ports"
+  }
+  if cro.order_mismatched > 0 ||
+    cro.composition_mismatched > 0 ||
+    cro.avg_displacement > 0.0 {
+    return "crossing-rank-order"
+  }
+  if pm.total_layer_mismatch > 0 || pm.avg_inversion_rate > 0.0 {
+    return "placement-major"
+  }
+  "none"
+}
+
+///|
+fn format_fixed4(value : Double) -> String {
+  if value.is_nan() || value.is_inf() {
+    return "NaN"
+  }
+  let negative = value < 0.0
+  let abs_val = if negative { -value } else { value }
+  let scaled = @double.round(abs_val * 10000.0).to_int64()
+  let whole = scaled / 10000L
+  let frac = (scaled % 10000L).to_string()
+  let pad = 4 - frac.length()
+  let buf = StringBuilder()
+  if negative && scaled > 0L {
+    buf.write_char('-')
+  }
+  buf.write_string(whole.to_string())
+  buf.write_char('.')
+  for _ in 0..<pad {
+    buf.write_char('0')
+  }
+  buf.write_string(frac)
+  buf.to_string()
+}
+
+///|
+fn main {
+  let raw_args = @env.args()
+  let cli_args : Array[String] = if raw_args.length() > 1 {
+    raw_args[1:].to_owned()
+  } else {
+    []
+  }
+  let options = parse_cli_options(cli_args)
+
+  let co = parse_cycle_orientation()
+  let sm = parse_sort_by_input_model()
+  let sp = parse_sort_by_input_ports()
+  let cro = parse_crossing_rank_order(options)
+  let cpt = parse_crossing_phase_trace(options)
+  let pm = parse_placement_major()
+  let e2e = parse_end_to_end(options)
+  let divergent = first_divergent_phase(co, sm, sp, cro, pm)
+  let upstream_source = options.upstream_layer_source.unwrap_or(
+    "final-coordinates",
+  )
+
+  println("=== elk phase waterfall ===")
+  println("cycle_orientation_mismatch=\{co.mismatched}/\{co.comparable}")
+  println(
+    "sort_by_input_model_order_mismatch=\{sm.order_mismatched}/\{sm.order_comparable}",
+  )
+  println(
+    "sort_by_input_model_composition_mismatch=\{sm.composition_mismatched}/\{sm.composition_comparable}",
+  )
+  println(
+    "sort_by_input_ports_mismatch_slots=\{sp.mismatched_slots}/\{sp.comparable_slots}",
+  )
+  println("crossing_rank_upstream_layer_source=\{upstream_source}")
+  println(
+    "crossing_rank_order_mismatch=\{cro.order_mismatched}/\{cro.order_comparable}",
+  )
+  println(
+    "crossing_rank_composition_mismatch=\{cro.composition_mismatched}/\{cro.composition_comparable}",
+  )
+  println(
+    "crossing_rank_avg_displacement=\{format_fixed4(cro.avg_displacement)}",
+  )
+  println(
+    "crossing_rank_avg_exact_order_match_rate=\{format_fixed4(cro.avg_exact_order_match_rate)}",
+  )
+  println(
+    "crossing_rank_avg_order_displacement=\{format_fixed4(cro.avg_order_displacement)}",
+  )
+  println(
+    "crossing_phase_post_sweep_order_mismatch=\{cpt.post_sweep_order_mismatched}/\{cpt.post_sweep_order_comparable}",
+  )
+  println(
+    "crossing_phase_final_order_mismatch=\{cpt.final_order_mismatched}/\{cpt.final_order_comparable}",
+  )
+  println(
+    "crossing_phase_post_sweep_composition_mismatch=\{cpt.post_sweep_composition_mismatched}/\{cpt.post_sweep_composition_comparable}",
+  )
+  println(
+    "crossing_phase_final_composition_mismatch=\{cpt.final_composition_mismatched}/\{cpt.final_composition_comparable}",
+  )
+  println(
+    "crossing_phase_post_sweep_avg_exact_order_match_rate=\{format_fixed4(cpt.post_sweep_avg_exact_order_match_rate)}",
+  )
+  println(
+    "crossing_phase_final_avg_exact_order_match_rate=\{format_fixed4(cpt.final_avg_exact_order_match_rate)}",
+  )
+  println(
+    "crossing_phase_post_sweep_avg_order_displacement=\{format_fixed4(cpt.post_sweep_avg_order_displacement)}",
+  )
+  println(
+    "crossing_phase_final_avg_order_displacement=\{format_fixed4(cpt.final_avg_order_displacement)}",
+  )
+  println("placement_major_layer_mismatch=\{pm.total_layer_mismatch}")
+  println(
+    "placement_major_avg_inversion_rate=\{format_fixed4(pm.avg_inversion_rate)}",
+  )
+  println(
+    "end_to_end_avg_weighted_gap=\{format_fixed4(e2e.avg_weighted_gap_index)}",
+  )
+  println(
+    "end_to_end_total_rank_composition_mismatch=\{e2e.total_major_rank_composition_mismatches}",
+  )
+  println(
+    "end_to_end_avg_logical_crossing_multiplier=\{format_fixed4(e2e.avg_logical_crossing_multiplier)}",
+  )
+  println("end_to_end_structural_ok=\{e2e.structural_ok}/\{e2e.fixtures}")
+  println("first_divergent_phase=\{divergent}")
+
+  if options.json_path is Some(out_path) {
+    let report_json : Json = {
+      "fixtures": Json::array(stress_fixtures.map(fn(s) { Json::string(s) })),
+      "cycleOrientation": {
+        "mismatched": co.mismatched.to_double(),
+        "comparable": co.comparable.to_double(),
+      },
+      "sortByInputModel": {
+        "orderMismatched": sm.order_mismatched.to_double(),
+        "orderComparable": sm.order_comparable.to_double(),
+        "compositionMismatched": sm.composition_mismatched.to_double(),
+        "compositionComparable": sm.composition_comparable.to_double(),
+      },
+      "sortByInputPorts": {
+        "mismatchedSlots": sp.mismatched_slots.to_double(),
+        "comparableSlots": sp.comparable_slots.to_double(),
+      },
+      "crossingRankOrder": {
+        "orderMismatched": cro.order_mismatched.to_double(),
+        "orderComparable": cro.order_comparable.to_double(),
+        "compositionMismatched": cro.composition_mismatched.to_double(),
+        "compositionComparable": cro.composition_comparable.to_double(),
+        "avgDisplacement": cro.avg_displacement,
+        "avgExactOrderMatchRate": cro.avg_exact_order_match_rate,
+        "avgOrderDisplacement": cro.avg_order_displacement,
+      },
+      "crossingPhaseTrace": {
+        "postSweepOrderMismatched": cpt.post_sweep_order_mismatched.to_double(),
+        "postSweepOrderComparable": cpt.post_sweep_order_comparable.to_double(),
+        "finalOrderMismatched": cpt.final_order_mismatched.to_double(),
+        "finalOrderComparable": cpt.final_order_comparable.to_double(),
+        "postSweepCompositionMismatched": cpt.post_sweep_composition_mismatched.to_double(),
+        "postSweepCompositionComparable": cpt.post_sweep_composition_comparable.to_double(),
+        "finalCompositionMismatched": cpt.final_composition_mismatched.to_double(),
+        "finalCompositionComparable": cpt.final_composition_comparable.to_double(),
+        "postSweepAvgExactOrderMatchRate": cpt.post_sweep_avg_exact_order_match_rate,
+        "finalAvgExactOrderMatchRate": cpt.final_avg_exact_order_match_rate,
+        "postSweepAvgOrderDisplacement": cpt.post_sweep_avg_order_displacement,
+        "finalAvgOrderDisplacement": cpt.final_avg_order_displacement,
+      },
+      "placementMajor": {
+        "totalLayerMismatch": pm.total_layer_mismatch.to_double(),
+        "avgInversionRate": pm.avg_inversion_rate,
+      },
+      "endToEnd": {
+        "avgWeightedGapIndex": e2e.avg_weighted_gap_index,
+        "totalMajorRankCompositionMismatches": e2e.total_major_rank_composition_mismatches.to_double(),
+        "avgLogicalCrossingMultiplier": e2e.avg_logical_crossing_multiplier,
+        "structuralOk": e2e.structural_ok.to_double(),
+        "fixtures": e2e.fixtures.to_double(),
+      },
+      "firstDivergentPhase": divergent,
+    }
+    let payload : Json = {
+      "generatedAtMs": @env.now().to_double(),
+      "report": report_json,
+    }
+    @fs.write_text(
+      out_path,
+      payload.stringify(indent=2),
+      create_mode=CreateOrTruncate,
+    )
+    println("json_report=\{out_path}")
+  }
+}
