@@ -14,7 +14,7 @@ async fn verify_corpus_chunk(chunk_index : Int32, chunk_count : Int32) -> Unit {
 
   let failures : Array[String] = []
   for path in selected {
-    let source = @fs.read_file(path).text()
+    let source = @fs.read_text(path)
 
     let rendered_ok = try {
       let svg = @beautiful_mermaid.render_mermaid(source)

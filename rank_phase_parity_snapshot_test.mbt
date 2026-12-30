@@ -187,7 +187,7 @@ async fn snapshot_rank_phase_parity(
   snapshot_filename : String,
   official_layers : Array[Array[String]],
 ) -> Unit {
-  let source = @fs.read_file(fixture_path).text()
+  let source = @fs.read_text(fixture_path)
   let graph = @parser_header_core.parse_mermaid(source.trim_end().to_owned())
   let setup_state = @layout_legacy_setup.build_legacy_layout_setup(
     graph,

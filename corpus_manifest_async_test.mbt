@@ -47,7 +47,7 @@ fn parse_manifest_int(content : String, key : String) -> Int32? {
 ///|
 #cfg(target="native")
 async test "Corpus manifest matches file-backed corpus counts" {
-  let manifest = @fs.read_file("testdata/corpus/manifest.json").text()
+  let manifest = @fs.read_text("testdata/corpus/manifest.json")
   let total_cases = parse_manifest_int(manifest, "totalCases")
   let supported_cases = parse_manifest_int(manifest, "supportedByMoonbit")
   let ascii_fixtures = parse_manifest_int(manifest, "asciiFixtures")
@@ -63,7 +63,7 @@ async test "Corpus manifest matches file-backed corpus counts" {
   let expected_files = corpus_expected_files()
   let mut supported_count = 0
   for path in expected_files {
-    match expected_supported_flag(@fs.read_file(path).text()) {
+    match expected_supported_flag(@fs.read_text(path)) {
       Some(true) => supported_count += 1
       _ => ()
     }

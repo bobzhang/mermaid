@@ -114,7 +114,7 @@ async fn repos_verify_markdown_chunk(
   let failures : Array[String] = []
   let mut checked = 0
   for path in selected {
-    let source = @fs.read_file(path).text()
+    let source = @fs.read_text(path)
     let blocks = repos_extract_mermaid_blocks(source)
     for i in 0..<blocks.length() {
       let block = blocks[i]
@@ -177,7 +177,7 @@ async test "Upstream markdown supported corpus has enough cases" {
   }
   let mut count = 0
   for path in files {
-    let source = @fs.read_file(path).text()
+    let source = @fs.read_text(path)
     for block in repos_extract_mermaid_blocks(source) {
       if repos_supported_mermaid_block(block) {
         count += 1

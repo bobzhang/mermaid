@@ -9,8 +9,8 @@ import {
 
 import {
   "bobzhang/beautiful_mermaid/layout/engine/graph/legacy/setup/core" @layout_legacy_setup,
-  "moonbitlang/async",
-  "moonbitlang/async/fs",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
   "moonbitlang/core/json",
   "moonbitlang/core/quickcheck",
   "moonbitlang/core/string",

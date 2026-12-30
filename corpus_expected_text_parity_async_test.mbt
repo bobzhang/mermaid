@@ -1,7 +1,7 @@
 ///|
 #cfg(target="native")
 async fn golden_from_text_fixture(path : String) -> String {
-  let content = @fs.read_file(path).text()
+  let content = @fs.read_text(path)
   let delimiter = "\n---\n"
   match content.find(delimiter) {
     Some(first_sep) => {
@@ -60,7 +60,7 @@ async fn verify_corpus_expected_text_chunk(
     let case_name = ts_expected_case_name_from_json_path(json_path)
     let ascii_path = "testdata/ascii/\{case_name}.txt"
     let unicode_path = "testdata/unicode/\{case_name}.txt"
-    let expected_text = @fs.read_file(json_path).text()
+    let expected_text = @fs.read_text(json_path)
 
     match expected_json_ascii_unicode(expected_text) {
       Some((expected_ascii, expected_unicode)) => {
