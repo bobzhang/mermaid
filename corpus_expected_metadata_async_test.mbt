@@ -26,7 +26,7 @@ fn expected_supported_flag(content : String) -> Bool? {
 ///|
 #cfg(target="native")
 async fn parser_support_for_input(input_path : String) -> Bool {
-  let input = @fs.read_file(input_path).text()
+  let input = @fs.read_text(input_path)
   try @parser_header_core.parse_mermaid(input) catch {
     _ => false
   } noraise {
@@ -50,7 +50,7 @@ async fn verify_corpus_metadata_chunk(
   for expected_path in selected {
     let case_name = ts_expected_case_name_from_json_path(expected_path)
     let input_path = "testdata/corpus/inputs/\{case_name}.mmd"
-    let expected_text = @fs.read_file(expected_path).text()
+    let expected_text = @fs.read_text(expected_path)
     match expected_supported_flag(expected_text) {
       Some(expected_supported) => {
         let actual_supported = parser_support_for_input(input_path)

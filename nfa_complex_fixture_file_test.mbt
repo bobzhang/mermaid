@@ -43,7 +43,7 @@ fn assert_render_smoke(source : String, token : String) -> Unit raise {
 ///|
 #cfg(target="native")
 async test "NFA fixture 004 parses and renders expected structure" {
-  let source = @fs.read_file("fixtures/nfa_004.mmd").text()
+  let source = @fs.read_text("fixtures/nfa_004.mmd")
   let graph = @parser_header_core.parse_mermaid(source)
 
   assert_eq(direction_name(graph.direction), "LR")
@@ -63,7 +63,7 @@ async test "NFA fixture 004 parses and renders expected structure" {
 ///|
 #cfg(target="native")
 async test "NFA fixture 005 parses and renders expected structure" {
-  let source = @fs.read_file("fixtures/nfa_005.mmd").text()
+  let source = @fs.read_text("fixtures/nfa_005.mmd")
   let graph = @parser_header_core.parse_mermaid(source)
 
   assert_eq(direction_name(graph.direction), "LR")
@@ -84,7 +84,7 @@ async test "NFA fixture 005 parses and renders expected structure" {
 ///|
 #cfg(target="native")
 async test "NFA fixture 006 parses branch-loop-merge topology" {
-  let source = @fs.read_file("fixtures/nfa_006.mmd").text()
+  let source = @fs.read_text("fixtures/nfa_006.mmd")
   let graph = @parser_header_core.parse_mermaid(source)
 
   assert_eq(direction_name(graph.direction), "LR")
@@ -107,7 +107,7 @@ async test "NFA fixture 006 parses branch-loop-merge topology" {
 ///|
 #cfg(target="native")
 async test "NFA fixture 007 parses parallel-source labels and epsilon exits" {
-  let source = @fs.read_file("fixtures/nfa_007.mmd").text()
+  let source = @fs.read_text("fixtures/nfa_007.mmd")
   let graph = @parser_header_core.parse_mermaid(source)
 
   assert_eq(direction_name(graph.direction), "LR")
@@ -131,7 +131,7 @@ async test "NFA fixture 007 parses parallel-source labels and epsilon exits" {
 ///|
 #cfg(target="native")
 async test "NFA fixture 008 parses dual branches with synchronized join" {
-  let source = @fs.read_file("fixtures/nfa_008.mmd").text()
+  let source = @fs.read_text("fixtures/nfa_008.mmd")
   let graph = @parser_header_core.parse_mermaid(source)
 
   assert_eq(direction_name(graph.direction), "LR")
@@ -158,7 +158,7 @@ async test "NFA fixture 008 parses dual branches with synchronized join" {
 ///|
 #cfg(target="native")
 async test "NFA fixture 009 parses multi-accept converging machine" {
-  let source = @fs.read_file("fixtures/nfa_009.mmd").text()
+  let source = @fs.read_text("fixtures/nfa_009.mmd")
   let graph = @parser_header_core.parse_mermaid(source)
 
   assert_eq(direction_name(graph.direction), "LR")
@@ -194,7 +194,7 @@ async test "All NFA fixtures parse and render smoke" {
     "nfa_008", "nfa_009",
   ]
   for name in fixture_names {
-    let source = @fs.read_file("fixtures/\{name}.mmd").text()
+    let source = @fs.read_text("fixtures/\{name}.mmd")
     if source.trim().to_owned() == "" {
       continue
     }

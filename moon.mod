@@ -2,10 +2,6 @@ name = "bobzhang/beautiful_mermaid"
 
 version = "0.2.3"
 
-import {
-  "moonbitlang/async@0.22.11",
-}
-
 readme = "README.mbt.md"
 
 repository = "https://github.com/bobzhang/mermaid"

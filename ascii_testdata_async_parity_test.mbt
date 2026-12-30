@@ -2,7 +2,7 @@
 #cfg(target="native")
 async fn ascii_mismatch_file(file_name : String) -> String? {
   let path = "testdata/ascii/\{file_name}"
-  let case_data = ts_parse_golden_text_case(@fs.read_file(path).text())
+  let case_data = ts_parse_golden_text_case(@fs.read_text(path))
   let actual = @beautiful_mermaid.render_mermaid_ascii(case_data.mermaid, options={
     use_ascii: true,
     padding_x: case_data.padding_x,
